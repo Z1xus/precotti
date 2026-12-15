@@ -21,6 +21,27 @@ struct Leaf {
     }
 };
 
+inline bool fuse_warp(const std::vector<Leaf>& inputs, const std::vector<Part>& parts, int channels, int w, int h)
+{
+    if (channels == 3 || !paired_warp(parts.data(), (int)parts.size(), channels, (int)inputs.size()) || w % 2 || h % 2)
+        return false;
+    const bool features = channels == 28;
+    for (int i = 0; i < 3; i++) {
+        if (inputs[i].w != w || inputs[i].h != h || inputs[i].c != (i == 1 ? 4 : features ? 7 : 3))
+            return false;
+    }
+    const Src& flow = parts.back().s[0];
+    if (flow.stages || flow.shift || flow.c0 || flow.k != 1)
+        return false;
+    const Src& mask = parts[features ? 5 : 3].s[0];
+    if (!features)
+        return !mask.stages && !mask.shift && !mask.c0 && mask.k == 1 && inputs[3].c == 1 && inputs[3].w == w && inputs[3].h == h;
+    const Src& extra = parts[6].s[0];
+    return inputs[3].c == feature_channels && inputs[3].w * 8 == w && inputs[3].h * 8 == h && mask.stages == 1 && extra.stages == 1 && mask.shift == 2
+        && extra.shift == 2 && mask.c0 == 4 && extra.c0 == 5 && mask.k == 1 && extra.k == 1 && mask.w[0] == extra.w[0] && mask.h[0] == extra.h[0]
+        && mask.w[1] == extra.w[1] && mask.h[1] == extra.h[1];
+}
+
 struct Backend {
     virtual ~Backend() = default;
     virtual Leaf convolution(const std::string& name, const Leaf& input, const std::vector<float>& weight, const std::vector<float>& bias,

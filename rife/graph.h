@@ -19,6 +19,7 @@
 
 #include "compose.comp.hex.h"
 #include "conv.comp.hex.h"
+#include "join.comp.hex.h"
 
 namespace {
 
@@ -36,6 +37,7 @@ public:
         std::vector<Part> parts;
         ncnn::VkMat table;
         float slope = 0;
+        bool joinable = false;
         int count = 0, w = 0, h = 0, channels = 0;
         ncnn::Pipeline* shader = nullptr;
         // the channel of the output where the step writes
@@ -128,7 +130,9 @@ public:
             } else {
                 if (out.empty())
                     out = tensor(step.w, step.h, step.channels, options);
-                if (step.macs)
+                if (step.macs && step.inputs.size() == 4)
+                    join(step, mats, out, time, cmd);
+                else if (step.macs)
                     convolve(step, mats[step.inputs[0]], out, cmd);
                 else
                     record(step, mats, time, cmd);
@@ -157,8 +161,16 @@ public:
         step.inputs = { input.id };
         const int h = stride == 2 ? (input.h - 1) / 2 + 1 : input.h, w = stride == 2 ? (input.w - 1) / 2 + 1 : input.w;
         if (kernel == 3 && activated && input.c % 4 == 0 && input.c >= 8 && input.c <= 96 && outputs % 16 == 0 && outputs <= 96 && w >= 64
-            && !matrix.empty())
-            step.shader = matrix_pipeline(stride, input.c, outputs);
+            && !matrix.empty()) {
+            if (stride == 2 && outputs == (input.c == 28 ? 16 : 32) && !current->steps.empty() && current->steps.back().joinable
+                && current->steps.back().output == input.id) {
+                step.shader = join_pipeline(input.c, outputs);
+                if (step.shader)
+                    step.inputs = current->steps.back().inputs;
+            }
+            if (!step.shader)
+                step.shader = matrix_pipeline(stride, input.c, outputs);
+        }
         if (step.shader) {
             step.w = w;
             step.h = h;
@@ -182,6 +194,7 @@ public:
             step.inputs.push_back(input.id);
         step.parts = parts;
         step.count = (int)parts.size();
+        step.joinable = timed && fuse_warp(inputs, parts, channels, w, h);
         const bool linear = inputs.size() <= 2 && std::all_of(parts.begin(), parts.end(), [](const Part& p) { return p.kind == LIN; });
         if (step.count == 1 && parts[0].kind == FINISH)
             step.shader = shader("FINISH", (int)inputs.size());
@@ -280,6 +293,50 @@ private:
             if (id != output && last[id] >= 0)
                 program.steps[last[id]].dead.push_back(id);
         }
+    }
+
+    ncnn::Pipeline* join_pipeline(int inputs, int outputs)
+    {
+        if (gpu->info.max_shared_memory_size() < (unsigned)inputs / 4 * 33 * 9 * 8 + 64 * 6 * 8)
+            return nullptr;
+        auto [it, fresh] = shaders.try_emplace({ "join", inputs }, nullptr);
+        auto& pipeline = it->second;
+        if (fresh) {
+            std::vector<uint32_t> spirv;
+            if (ncnn::compile_spirv_module(join_comp_data, sizeof(join_comp_data), opt, spirv))
+                return nullptr;
+            pipeline = new ncnn::Pipeline(gpu);
+            pipeline->set_subgroup_size(32);
+            pipeline->set_local_size_xyz(32, 4, 1);
+            std::vector<ncnn::vk_specialization_type> specs(2);
+            specs[0].i = inputs / 4;
+            specs[1].i = outputs;
+            if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs)) {
+                delete pipeline;
+                pipeline = nullptr;
+            }
+        }
+        return pipeline;
+    }
+
+    static void join(const Step& step, const std::vector<ncnn::VkMat>& mats, const ncnn::VkMat& out, float time, ncnn::VkCompute& cmd)
+    {
+        const auto& ids = step.inputs;
+        const auto& in = mats[ids[0]];
+        const auto& features = mats[ids[3]];
+        std::vector<ncnn::vk_constant_type> constants(7);
+        constants[0].i = in.w;
+        constants[1].i = in.h;
+        constants[2].i = (int)in.cstep;
+        constants[3].i = (int)features.cstep;
+        constants[4].i = (int)out.cstep;
+        constants[5].f = step.slope;
+        constants[6].f = time;
+        ncnn::VkMat grid;
+        grid.w = (out.w + 15) / 16 * 32;
+        grid.h = out.h;
+        grid.c = 1;
+        cmd.record_pipeline(step.shader, { in, mats[ids[1]], mats[ids[2]], features, out, step.table }, constants, grid);
     }
 
     ncnn::Pipeline* matrix_pipeline(int stride, int inputs, int outputs)

@@ -522,6 +522,7 @@ struct Rife {
                 return failed;
             };
             const auto flush = [&] { return submit(true); };
+            const int64_t budget = gpu->info.type() == 0 && opt.use_cooperative_matrix && opt.use_fp16_arithmetic ? 64LL << 30 : SUBMIT_MACS;
             int64_t work = 0;
             ncnn::VkMat result;
             try {
@@ -552,13 +553,13 @@ struct Rife {
                     tensors[0] = mats[index];
                     tensors[0].c = 3;
                     tensors[graph.frame.output] = mats[index];
-                    if (graph.run(graph.frame, tensors, 0.f, cmd, options, flush, work, SUBMIT_MACS))
+                    if (graph.run(graph.frame, tensors, 0.f, cmd, options, flush, work, budget))
                         return fail(starved() || gone ? STARVED : FAILED);
                 }
                 tensors.assign(graph.pair.tensors, ncnn::VkMat());
                 tensors[0] = mats[0];
                 tensors[1] = mats[1];
-                if (graph.run(graph.pair, tensors, time, cmd, options, flush, work, SUBMIT_MACS))
+                if (graph.run(graph.pair, tensors, time, cmd, options, flush, work, budget))
                     return fail(starved() || gone ? STARVED : FAILED);
                 result = tensors[graph.pair.output];
                 tensors.clear();
