@@ -80,7 +80,16 @@ __device__ Tap pick(int x, float scale, int size)
 }
 
 struct At {
-    int off, step;
+    int pixel, first, step, cs;
+    bool packed;
+
+    __device__ int channel(int i) const
+    {
+        int q = first + i * step;
+        if (packed && q >= feature_start)
+            q = feature_start + (q % phase_count) * 8 + (q - feature_start) / phase_count;
+        return pixel + q * cs;
+    }
 };
 
 __device__ At locate(const Bind& t, const Src& s, int x, int y)
@@ -88,17 +97,18 @@ __device__ At locate(const Bind& t, const Src& s, int x, int y)
     const int mask = s.shuffle - 1;
     const int q = (s.c0 * s.shuffle + (y & mask)) * s.shuffle + (x & mask);
     const int offset = s.shuffle / 2;
-    return { q * t.cs + (((y + offset) >> s.shift) * t.w + ((x + offset) >> s.shift)) * t.ps, s.shuffle * s.shuffle * t.cs };
+    const int pixel = (((y + offset) >> s.shift) * t.w + ((x + offset) >> s.shift)) * t.ps;
+    return { pixel, q, s.shuffle * s.shuffle, t.cs, s.shift != 0 && t.channels == feature_channels };
 }
 
 __device__ void gather(const Bind& t, const Src& s, int x, int y, float weight, int lo, int count, float* acc)
 {
     const At at = locate(t, s, x, y);
-    const half* data = (const half*)t.data + at.off + lo * at.step;
+    const half* data = (const half*)t.data;
 #pragma unroll
     for (int i = 0; i < 8; i++) {
         if (i < count)
-            acc[i] += weight * to_float(data[i * at.step]);
+            acc[i] += weight * to_float(data[at.channel(i + lo)]);
     }
 }
 
@@ -165,7 +175,6 @@ __device__ void warp(const Bind& source, const Src& image, const Bind& flowing, 
 {
     const int w = image.w[0], h = image.h[0];
     const Tap tx = pick(x, image.sx[0], w), ty = pick(y, image.sy[0], h);
-    const int step = image.shuffle * image.shuffle * source.cs;
 #pragma unroll 1
     for (int j = 0; j < 4; j++) {
         const float resize = ((j & 1) ? tx.f : 1.f - tx.f) * ((j & 2) ? ty.f : 1.f - ty.f);
@@ -173,24 +182,24 @@ __device__ void warp(const Bind& source, const Src& image, const Bind& flowing, 
             continue;
         const int px = (j & 1) ? tx.b : tx.a, py = (j & 2) ? ty.b : ty.a;
         const At at = locate(flowing, flow, px, py);
-        const half* flows = (const half*)flowing.data + at.off;
-        const float sx = (float)px + to_float(flows[0]), sy = (float)py + to_float(flows[at.step]);
+        const half* flows = (const half*)flowing.data;
+        const float sx = (float)px + to_float(flows[at.channel(0)]), sy = (float)py + to_float(flows[at.channel(1)]);
         const int x0 = (int)floor(sx), y0 = (int)floor(sy);
         const int left = clamp(x0, 0, w - 1), right = clamp(x0 + 1, 0, w - 1);
         const int top = clamp(y0, 0, h - 1), bottom = clamp(y0 + 1, 0, h - 1);
         const float ax = sx - (float)left, ay = sy - (float)top;
-        int off[4];
+        At off[4];
 #pragma unroll
         for (int k = 0; k < 4; k++)
-            off[k] = locate(source, image, (k & 1) ? right : left, (k & 2) ? bottom : top).off;
-        const half* data = (const half*)source.data + lo * step;
+            off[k] = locate(source, image, (k & 1) ? right : left, (k & 2) ? bottom : top);
+        const half* data = (const half*)source.data;
 #pragma unroll
         for (int i = 0; i < 8; i++) {
             if (i < count) {
-                const half* at = data + i * step;
                 // nested like vulkan: a flow far outside the image gives weights far outside 0 to 1
-                const float sum = (to_float(at[off[0]]) * (1.f - ax) + to_float(at[off[1]]) * ax) * (1.f - ay)
-                    + (to_float(at[off[2]]) * (1.f - ax) + to_float(at[off[3]]) * ax) * ay;
+                const float sum
+                    = (to_float(data[off[0].channel(lo + i)]) * (1.f - ax) + to_float(data[off[1].channel(lo + i)]) * ax) * (1.f - ay)
+                    + (to_float(data[off[2].channel(lo + i)]) * (1.f - ax) + to_float(data[off[3].channel(lo + i)]) * ax) * ay;
                 acc[i] += image.k * resize * to_float(to_half(sum));
             }
         }
@@ -294,7 +303,8 @@ extern "C" __global__ __attribute__((launch_bounds(128, 8))) void compose(Compos
     }
 }
 
-constexpr int patch = 33 * 17;
+template <int C> constexpr int rows = C == 28 ? feature_rows : rgb_rows;
+template <int C> constexpr int patch = 33 * (2 * rows<C> + 1);
 
 template <int N> __device__ void sample_image(const Bind& image, float sx, float sy, float* value)
 {
@@ -310,6 +320,30 @@ template <int N> __device__ void sample_image(const Bind& image, float sx, float
     }
 }
 
+__device__ void features(const Bind& b, int x, int y, float* values)
+{
+    const Tap tx = pick(x, 0.5f, (b.w - 1) * 4), ty = pick(y, 0.5f, (b.h - 1) * 4);
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const int px = j & 1 ? tx.b : tx.a, py = j & 2 ? ty.b : ty.a;
+        const int pos = (py & 3) * 4 + (px & 3);
+        const half* data = (const half*)b.data + (((py + 2) >> 2) * b.w + ((px + 2) >> 2)) * b.ps;
+        const float k = (j & 1 ? tx.f : 1.f - tx.f) * (j & 2 ? ty.f : 1.f - ty.f);
+        values[0] += k * to_float(data[(64 + pos) * b.cs]);
+        const half* v = data + (feature_start + pos * 8) * b.cs;
+        if (b.cs == 1) {
+            v4 packed = *(const v4*)v;
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+                values[1 + i] += k * to_float((half)(packed[i / 2] >> ((i % 2) * 16)));
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+                values[1 + i] += k * to_float(v[i * b.cs]);
+        }
+    }
+}
+
 template <int C> __device__ void fetch(const Compose& p, v4* dest, int x, int y)
 {
     const int pixel = y * p.in[0].w + x;
@@ -320,41 +354,32 @@ template <int C> __device__ void fetch(const Compose& p, v4* dest, int x, int y)
     sample_image<C == 28 ? 7 : 3>(p.in[2], x + z, y + w, b);
     float mask;
     if (C == 28) {
-        const Src& s = p.parts[5].s[0];
-        const Tap tx = pick(x, s.sx[0], s.w[0]), ty = pick(y, s.sy[0], s.h[0]);
         float values[9] = { };
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            const At at = locate(p.in[3], s, j & 1 ? tx.b : tx.a, j & 2 ? ty.b : ty.a);
-            const half* data = (const half*)p.in[3].data + at.off;
-            const float k = (j & 1 ? tx.f : 1.f - tx.f) * (j & 2 ? ty.f : 1.f - ty.f);
-#pragma unroll
-            for (int i = 0; i < 9; i++)
-                values[i] += k * to_float(data[i * at.step]);
-        }
+        features(p.in[3], x, y, values);
         mask = values[0];
-        dest[patch] = { bits(a[5], a[6]), bits(b[3], b[4]), bits(b[5], b[6]), bits(*p.time, mask) };
-        dest[2 * patch] = { bits(values[1], values[2]), bits(values[3], values[4]), bits(values[5], values[6]), bits(values[7], values[8]) };
+        dest[patch<C>] = { bits(a[5], a[6]), bits(b[3], b[4]), bits(b[5], b[6]), bits(*p.time, mask) };
+        dest[2 * patch<C>]
+            = { bits(values[1], values[2]), bits(values[3], values[4]), bits(values[5], values[6]), bits(values[7], values[8]) };
     } else
         mask = to_float(((const half*)p.in[3].data)[pixel]);
     dest[0] = { bits(a[0], a[1]), bits(a[2], b[0]), bits(b[1], b[2]), C == 28 ? bits(a[3], a[4]) : bits(*p.time, mask) };
-    dest[(C == 28 ? 3 : 1) * patch] = { bits(u, v), bits(z, w), 0, 0 };
+    dest[(C == 28 ? 3 : 1) * patch<C>] = { bits(u, v), bits(z, w), 0, 0 };
 }
 
 template <int C> __device__ void joined(const Compose& p, const unsigned* weight, float slope, v4* tile)
 {
     constexpr int M = C == 28 ? 16 : 32, groups = (C + 7) / 8;
     const int lane = __nvvm_read_ptx_sreg_tid_x(), warp = __nvvm_read_ptx_sreg_tid_y();
-    const int ox = __nvvm_read_ptx_sreg_ctaid_x() * 16, oy = __nvvm_read_ptx_sreg_ctaid_y() * 8;
+    const int ox = __nvvm_read_ptx_sreg_ctaid_x() * 16, oy = __nvvm_read_ptx_sreg_ctaid_y() * rows<C>;
 
-    for (int j = lane + warp * 32; j < patch; j += 256) {
+    for (int j = lane + warp * 32; j < patch<C>; j += 32 * rows<C>) {
         const int x = ox * 2 - 1 + j % 33, y = oy * 2 - 1 + j / 33;
         if ((unsigned)x < (unsigned)p.in[0].w && (unsigned)y < (unsigned)p.in[0].h)
             fetch<C>(p, tile + j, x, y);
         else {
 #pragma unroll
             for (int i = 0; i < groups; i++)
-                tile[j + i * patch] = v4 { };
+                tile[j + i * patch<C>] = v4 { };
         }
     }
     asm volatile("bar.sync 0;" ::: "memory");
@@ -366,7 +391,7 @@ template <int C> __device__ void joined(const Compose& p, const unsigned* weight
         const int base = (2 * warp + t / 3) * 33 + 2 * row + t % 3;
 #pragma unroll
         for (int g = 0; g < groups; g++) {
-            const unsigned a = tile[g * patch + base][col], b = tile[g * patch + base + 16][col];
+            const unsigned a = tile[g * patch<C> + base][col], b = tile[g * patch<C> + base + 16][col];
 #pragma unroll
             for (int o = 0; o < M / 8; o++) {
                 const unsigned f = weight[((t * groups + g) * M + o * 8 + row) * 4 + col];
@@ -392,11 +417,43 @@ template <int C> __device__ void joined(const Compose& p, const unsigned* weight
 
 extern "C" __global__ void join_conv(Compose p, const unsigned* weights, float slope)
 {
-    __shared__ v4 tile[patch * 4];
-    if (p.channels == 28)
-        joined<28>(p, weights, slope, tile);
-    else
-        joined<12>(p, weights, slope, tile);
+    __shared__ v4 tile[patch<12> * 2];
+    joined<12>(p, weights, slope, tile);
+}
+
+extern "C" __global__ void join_features(Compose p, const unsigned* weights, float slope)
+{
+    __shared__ v4 tile[patch<28> * 4];
+    joined<28>(p, weights, slope, tile);
+}
+
+__device__ void pyramid(const Bind& b, int scale, int x, int y, float* value)
+{
+    const Tap tx = pick(x, 0.5f, (b.w - 1) * 4), ty = pick(y, 0.5f, (b.h - 1) * 4);
+    v4 taps[4];
+    float mask[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const int px = j & 1 ? tx.b : tx.a, py = j & 2 ? ty.b : ty.a;
+        const int phase = (py & 3) * 4 + (px & 3);
+        const half* data = (const half*)b.data + (((py + 2) >> 2) * b.w + ((px + 2) >> 2)) * b.ps;
+        mask[j] = to_float(data[64 + phase]);
+        taps[j] = *(const v4*)(data + feature_start + phase * 8);
+    }
+    const float d = 0.25f / scale;
+#pragma unroll 1
+    for (int t = 0; t < 4; t++) {
+        const float ax = tx.f == 0.f || tx.f == 1.f ? tx.f : tx.f + (t & 1 ? d : -d);
+        const float ay = ty.f == 0.f || ty.f == 1.f ? ty.f : ty.f + (t & 2 ? d : -d);
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float k = 0.25f * (j & 1 ? ax : 1.f - ax) * (j & 2 ? ay : 1.f - ay);
+            value[0] += k * mask[j];
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+                value[i + 1] += k * to_float((half)(taps[j][i / 2] >> ((i % 2) * 16)));
+        }
+    }
 }
 
 template <int C> __device__ void paired(const Compose& p, int x, int y)
@@ -407,10 +464,32 @@ template <int C> __device__ void paired(const Compose& p, int x, int y)
     const Src& image = parts[0].s[0];
     const int pixel = y * p.out.w + x;
     float a[8] = { }, b[8] = { }, m[8] = { };
-    warp(p.in[0], image, p.in[1], parts[0].s[1], x, y, 0, n, a);
-    warp(p.in[2], image, p.in[1], C == 3 ? parts[0].s[3] : parts[1].s[1], x, y, 0, n, b);
+    const Tap tx = pick(x, image.sx[0], image.w[0]), ty = pick(y, image.sy[0], image.h[0]);
+#pragma unroll 1
+    for (int j = 0; j < 4; j++) {
+        const float k = (j & 1 ? tx.f : 1.f - tx.f) * (j & 2 ? ty.f : 1.f - ty.f);
+        if (k == 0.f)
+            continue;
+        const int px = j & 1 ? tx.b : tx.a, py = j & 2 ? ty.b : ty.a;
+        const int cs = p.in[1].cs;
+        const half* f = (const half*)p.in[1].data + py * p.in[1].w + px;
+        float first[n], second[n];
+        sample_image<n>(p.in[0], px + to_float(f[0]), py + to_float(f[cs]), first);
+        sample_image<n>(p.in[2], px + to_float(f[cs * 2]), py + to_float(f[cs * 3]), second);
+#pragma unroll
+        for (int i = 0; i < n; i++) {
+            a[i] += k * rounded(first[i]);
+            b[i] += k * rounded(second[i]);
+        }
+    }
     const Src& s = C == 3 ? parts[0].s[4] : parts[mask].s[0];
-    add(p.in[3], s, s.k, x, y, 0, 1, m);
+    float values[9] = { };
+    const bool packed = C == 28 && p.in[3].ps == feature_channels && p.scale;
+    if (packed) {
+        pyramid(p.in[3], p.scale, x, y, values);
+        m[0] = values[0];
+    } else
+        add(p.in[3], s, s.k, x, y, 0, 1, m);
     half* out = (half*)p.out.data;
     if (C == 3) {
         const float rest = rounded(1.f - m[0]);
@@ -426,9 +505,10 @@ template <int C> __device__ void paired(const Compose& p, int x, int y)
     v4* dest = (v4*)(out + pixel * p.out.ps);
     dest[0] = { bits(a[0], a[1]), bits(a[2], b[0]), bits(b[1], b[2]), C == 28 ? bits(a[3], a[4]) : bits(*p.time, m[0]) };
     if (C == 28) {
-        float features[8] = { };
+        float* features = values + 1;
         const Src& t = parts[6].s[0];
-        add(p.in[3], t, t.k, x, y, 0, 8, features);
+        if (!packed)
+            add(p.in[3], t, t.k, x, y, 0, 8, features);
         dest[1] = { bits(a[5], a[6]), bits(b[3], b[4]), bits(b[5], b[6]), bits(*p.time, m[0]) };
         dest[2]
             = { bits(features[0], features[1]), bits(features[2], features[3]), bits(features[4], features[5]), bits(features[6], features[7]) };
@@ -456,10 +536,10 @@ __device__ void sum_of(const Bind& t, const Src& s, const int (&x)[4], const int
 #pragma unroll
     for (int j = 0; j < 4; j++) {
         const At at = locate(t, s, x[j], y[j]);
-        const half* data = (const half*)t.data + at.off;
+        const half* data = (const half*)t.data;
 #pragma unroll
         for (int i = 0; i < N; i++)
-            v[j][i] = weight[j] != 0.f && i < count ? to_float(data[i * at.step]) : 0.f;
+            v[j][i] = weight[j] != 0.f && i < count ? to_float(data[at.channel(i)]) : 0.f;
     }
 #pragma unroll
     for (int i = 0; i < N; i++)
@@ -507,6 +587,76 @@ __device__ void add_all(const Bind& t, const Src& s, float k, int x, int y, int 
             sum_of<N>(t, s, px, py, weight, count, acc);
         }
     }
+}
+
+__device__ int phase(const Bind& b, int x, int y)
+{
+    return ((y & 3) * 4 + (x & 3)) * b.cs + (((y + 2) >> 2) * b.w + ((x + 2) >> 2)) * b.ps;
+}
+
+extern "C" __global__ void finish(Compose p)
+{
+    const int x = thread_x(), y = thread_y();
+    if (x >= p.out.w || y >= p.out.h)
+        return;
+    const int pixel = y * p.out.w + x;
+    const Bind& b = p.in[3];
+    const half* delta = (const half*)b.data + phase(b, x, y);
+    const half* previous = (const half*)p.in[1].data + pixel;
+    float f[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+        f[i] = rounded(to_float(previous[i * p.in[1].cs]) + to_float(delta[i * 16 * b.cs]));
+    float a[3], c[3];
+    sample_image<3>(p.in[0], x + f[0], y + f[1], a);
+    sample_image<3>(p.in[2], x + f[2], y + f[3], c);
+    const float prior = p.in[4].data ? to_float(((const half*)p.in[4].data)[pixel]) : 0.f;
+    const float m = rounded(sigmoid(prior + to_float(delta[64 * b.cs]))), rest = rounded(1.f - m);
+#pragma unroll
+    for (int i = 0; i < 3; i++)
+        ((half*)p.out.data)[i * p.out.cs + pixel] = to_half(rounded(rounded(a[i]) * m) + rounded(rounded(c[i]) * rest));
+}
+
+template <int N> __device__ void update_flow(const Compose& p, int x, int y)
+{
+    const bool prev = p.parts[0].terms == 2;
+    const Src& s = p.parts[0].s[prev ? 1 : 0];
+    const Bind& b = prev ? p.in[1] : p.in[0];
+    const half* data = (const half*)b.data + (N == 1 ? 64 : 0) * b.cs;
+    const int pixel = y * p.out.w + x;
+    int at[4];
+    float k[4];
+    if (s.stages == 0) {
+        at[0] = phase(b, x, y);
+        k[0] = s.k;
+    } else {
+        int px[4], py[4];
+        samples(s, 0, x, y, s.k, px, py, k);
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            at[j] = phase(b, px[j], py[j]);
+    }
+#pragma unroll
+    for (int i = 0; i < N; i++) {
+        const half* q = data + i * 16 * b.cs;
+        float v = to_float(q[at[0]]) * k[0];
+        if (s.stages)
+            v = (v + to_float(q[at[1]]) * k[1]) + (to_float(q[at[2]]) * k[2] + to_float(q[at[3]]) * k[3]);
+        if (prev)
+            v += to_float(((const half*)p.in[0].data)[i * p.in[0].cs + pixel]);
+        ((half*)p.out.data)[i * p.out.cs + pixel] = to_half(v);
+    }
+}
+
+extern "C" __global__ void update(Compose p)
+{
+    const int x = thread_x(), y = thread_y();
+    if (x >= p.out.w || y >= p.out.h)
+        return;
+    if (p.channels == 1)
+        update_flow<1>(p, x, y);
+    else
+        update_flow<4>(p, x, y);
 }
 
 template <int N>

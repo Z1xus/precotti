@@ -103,8 +103,11 @@ struct Dim3 {
 int (*cuda_launch)(const void*, Dim3, Dim3, void**, size_t, cudaStream_t);
 
 struct Kernels {
+    void* finish = nullptr;
+    void* update = nullptr;
     void* pair_warp = nullptr;
     void* join_conv = nullptr;
+    void* join_features = nullptr;
     void* compose = nullptr;
     void* simple = nullptr;
     void* yuv_in = nullptr;
@@ -247,7 +250,10 @@ bool load_libraries()
         loaded = cuda_ok(cuda_free(nullptr)) && cuda_ok(cuda_library_load(&library, kernels_ptx, nullptr, nullptr, 0, nullptr, nullptr, 0))
             && cuda_ok(cuda_library_kernel(&kernels.compose, library, "compose"))
             && cuda_ok(cuda_library_kernel(&kernels.simple, library, "simple"))
+            && cuda_ok(cuda_library_kernel(&kernels.join_features, library, "join_features"))
             && cuda_ok(cuda_library_kernel(&kernels.join_conv, library, "join_conv"))
+            && cuda_ok(cuda_library_kernel(&kernels.finish, library, "finish"))
+            && cuda_ok(cuda_library_kernel(&kernels.update, library, "update"))
             && cuda_ok(cuda_library_kernel(&kernels.pair_warp, library, "pair_warp"))
             && cuda_ok(cuda_library_kernel(&kernels.yuv_in, library, "yuv_in"))
             && cuda_ok(cuda_library_kernel(&kernels.yuv_out, library, "yuv_out"));

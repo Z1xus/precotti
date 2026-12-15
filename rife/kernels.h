@@ -1,6 +1,6 @@
 #pragma once
 
-enum { MAX_INPUTS = 12, LIN = 0, WARP = 1, BLEND = 2 };
+enum { MAX_INPUTS = 12, LIN = 0, WARP = 1, BLEND = 2, FINISH = 3 };
 
 struct Src {
     int input;
@@ -26,7 +26,7 @@ struct Part {
 
 struct Bind {
     const void* data;
-    int cs, ps, w, h;
+    int cs, ps, w, h, channels;
 };
 
 struct Compose {
@@ -36,7 +36,14 @@ struct Compose {
     const Part* parts;
     int count;
     int channels;
+    int scale;
 };
+
+constexpr int phase_count = 16;
+constexpr int feature_start = 5 * phase_count;
+constexpr int feature_channels = feature_start + 8 * phase_count;
+constexpr int rgb_rows = 6;
+constexpr int feature_rows = 4;
 
 struct Yuv {
     int w, h, u, v, sub, padw, padh, cstep;
@@ -76,4 +83,29 @@ inline bool paired_warp(const Part* parts, int count, int channels, int inputs)
             && part.s[0].input == input;
     };
     return linear(n + 1, 1, 3) && (!features || linear(n + 2, 8, 3)) && linear(count - 1, 4, 1);
+}
+
+inline bool flow_update(const Part& p, int inputs)
+{
+    if (p.kind != LIN || (p.n != 4 && p.n != 1) || p.terms != inputs || inputs < 1 || inputs > 2 || p.bias || p.time)
+        return false;
+    const Src& s = p.s[inputs - 1];
+    const Src& a = p.s[0];
+    return s.input == inputs - 1 && s.shift == 2 && s.c0 == (p.n == 4 ? 0 : 4) && s.stages <= 1
+        && (inputs == 1 || (a.input == 0 && !a.c0 && !a.shift && !a.stages && a.k == 1));
+}
+
+inline int pyramid_scale(const Part* parts, int w, int h)
+{
+    const Src& image = parts[0].s[0];
+    const int scale = image.w[0] / w;
+    if ((scale != 2 && scale != 4 && scale != 8) || image.w[0] != w * scale || image.h[0] != h * scale)
+        return 0;
+    for (int i = 5; i <= 6; i++) {
+        const Src& s = parts[i].s[0];
+        if (s.shift != 2 || s.stages != 2 || s.k != 1 || s.c0 != i - 1 || s.w[0] * 2 != w || s.h[0] * 2 != h || s.w[1] != image.w[0]
+            || s.h[1] != image.h[0] || s.w[2] != w || s.h[2] != h)
+            return 0;
+    }
+    return scale;
 }

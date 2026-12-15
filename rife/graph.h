@@ -183,11 +183,17 @@ public:
         step.parts = parts;
         step.count = (int)parts.size();
         const bool linear = inputs.size() <= 2 && std::all_of(parts.begin(), parts.end(), [](const Part& p) { return p.kind == LIN; });
-        if (linear && step.count == 1 && parts[0].n <= 8 && parts[0].terms > 0)
+        if (step.count == 1 && parts[0].kind == FINISH)
+            step.shader = shader("FINISH", (int)inputs.size());
+        else if (step.count == 1 && !parts[0].sigmoid && flow_update(parts[0], (int)inputs.size())
+            && (inputs.size() == 1 || inputs[0].c == channels))
+            step.shader = shader("UPDATE", channels);
+        else if (linear && step.count == 1 && parts[0].n <= 8 && parts[0].terms > 0)
             step.shader = shader("SIMPLE", parts[0].n);
-        else if (current == &pair && paired_warp(parts.data(), step.count, channels, (int)inputs.size()))
-            step.shader = shader("PAIRED", channels);
-        else
+        else if (current == &pair && paired_warp(parts.data(), step.count, channels, (int)inputs.size())) {
+            const bool scaled = channels == 28 && pyramid_scale(parts.data(), w, h);
+            step.shader = shader(scaled ? "PYRAMID" : "PAIRED", channels);
+        } else
             step.shader = shader(linear ? "LINEAR" : "GENERAL", 0);
         step.w = w;
         step.h = h;
@@ -255,6 +261,16 @@ private:
     static void seal(Program& program, int output, int given)
     {
         program.output = output;
+        std::vector<char> live(program.tensors, 0);
+        live[output] = 1;
+        for (auto it = program.steps.rbegin(); it != program.steps.rend(); ++it) {
+            if (live[it->output]) {
+                for (int id : it->inputs)
+                    live[id] = 1;
+            }
+        }
+        auto& steps = program.steps;
+        steps.erase(std::remove_if(steps.begin(), steps.end(), [&](const Step& step) { return !live[step.output]; }), steps.end());
         std::vector<int> last(program.tensors, -1);
         for (size_t index = 0; index < program.steps.size(); index++) {
             for (int id : program.steps[index].inputs)

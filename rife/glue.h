@@ -61,7 +61,7 @@ public:
     }
     const char* getPluginVersion() const noexcept override
     {
-        return "2";
+        return "3";
     }
     const char* getPluginNamespace() const noexcept override
     {
@@ -126,8 +126,8 @@ public:
     {
         const int c = (int)desc.dims.d[1], h = (int)desc.dims.d[2], w = (int)desc.dims.d[3];
         if (desc.format == TensorFormat::kHWC8)
-            return { data, 1, (c + 7) / 8 * 8, w, h };
-        return { data, h * w, 1, w, h };
+            return { data, 1, (c + 7) / 8 * 8, w, h, c };
+        return { data, h * w, 1, w, h, c };
     }
 
     int32_t enqueue(const PluginTensorDesc* inputDesc, const PluginTensorDesc* outputDesc, const void* const* inputs, void* const* outputs, void*,
@@ -146,12 +146,20 @@ public:
         if (shape.outputs) {
             const void* kernel = inputs[shape.inputs + 1];
             void* params[] = { &args, &kernel, &shape.slope };
-            return cuda_launch(
-                kernels.join_conv, { (unsigned)(args.out.w + 15) / 16, (unsigned)(args.out.h + 7) / 8, 1 }, { 32, 8, 1 }, params, 0, stream);
+            const bool features = shape.channels == 28;
+            const unsigned rows = features ? feature_rows : rgb_rows;
+            const Dim3 grid = { (unsigned)(args.out.w + 15) / 16, (args.out.h + rows - 1) / rows, 1 };
+            return cuda_launch(features ? kernels.join_features : kernels.join_conv, grid, { 32, rows, 1 }, params, 0, stream);
         }
         void* list[] = { &args };
         const Dim3 block = { 32, 4, 1 }, grid = { (unsigned)(args.out.w + 31) / 32, (unsigned)(args.out.h + 3) / 4, 1 };
-        if (paired && (shape.channels == 3 || (args.out.ps > 1 && args.time)))
+        if (parts[0].kind == FINISH)
+            return cuda_launch(kernels.finish, grid, block, list, 0, stream);
+        if (update && (shape.inputs == 1 || args.in[0].ps == 1))
+            return cuda_launch(kernels.update, grid, block, list, 0, stream);
+        args.scale = scale;
+        if (paired && args.in[0].ps == 1 && args.in[1].ps == 1 && args.in[2].ps == 1
+            && (shape.channels == 3 || (args.out.ps > 1 && args.time)))
             return cuda_launch(kernels.pair_warp, grid, block, list, 0, stream);
         return cuda_launch(shape.simple ? kernels.simple : kernels.compose, grid, block, list, shape.count * sizeof(Part), stream);
     }
@@ -170,7 +178,8 @@ private:
     std::vector<char> spec;
     Shape shape = { };
     std::vector<Part> parts;
-    bool paired = false;
+    bool paired = false, update = false;
+    int scale = 0;
     Part* device = nullptr;
     int fitted[2] = { 0, 0 };
     PluginField field = { };
@@ -182,7 +191,9 @@ private:
         field = PluginField("spec", spec.data(), PluginFieldType::kINT8, (int32_t)spec.size());
         parts.resize(shape.count);
         memcpy(parts.data(), spec.data() + sizeof(shape), shape.count * sizeof(Part));
+        update = shape.count == 1 && !parts[0].sigmoid && flow_update(parts[0], shape.inputs);
         paired = paired_warp(parts.data(), shape.count, shape.channels, shape.inputs);
+        scale = paired && shape.channels == 28 ? pyramid_scale(parts.data(), shape.width, shape.height) : 0;
         if (cuda_malloc((void**)&device, shape.count * sizeof(Part)) == 0 && !fit(shape.width, shape.height)) {
             cuda_free(device);
             device = nullptr;
@@ -269,7 +280,7 @@ struct GlueCreator : IPluginCreatorV3One {
     }
     const char* getPluginVersion() const noexcept override
     {
-        return "2";
+        return "3";
     }
     const char* getPluginNamespace() const noexcept override
     {

@@ -34,11 +34,18 @@ struct Network : Backend {
         return object;
     }
 
-    Weights half(const std::vector<float>& numbers)
+    Weights half(const std::vector<float>& numbers, bool pack = false)
     {
         keep.emplace_back(numbers.size());
-        for (size_t i = 0; i < numbers.size(); i++)
+        const size_t block = pack ? numbers.size() / feature_channels : 0;
+        const size_t plain = pack ? feature_start * block : numbers.size();
+        for (size_t i = 0; i < plain; i++)
             keep.back()[i] = float_to_half(numbers[i]);
+        for (size_t i = plain; i < numbers.size(); i++) {
+            const size_t c = (i - plain) / block;
+            const size_t dest = feature_start + (c % phase_count) * 8 + c / phase_count;
+            keep.back()[dest * block + i % block] = float_to_half(numbers[i]);
+        }
         return Weights { DataType::kHALF, keep.back().data(), (int64_t)numbers.size() };
     }
 
@@ -67,7 +74,9 @@ struct Network : Backend {
             layer->setName(name.c_str());
             return wrap(layer->getOutput(0), outputs, input.h / 2, input.w / 2);
         }
-        IConvolutionLayer* conv = check(net.addConvolutionNd(*tensors[input.id], outputs, DimsHW(kernel, kernel), half(weight), half(bias)));
+        const bool pack = kernel == 2 && outputs == feature_channels;
+        IConvolutionLayer* conv
+            = check(net.addConvolutionNd(*tensors[input.id], outputs, DimsHW(kernel, kernel), half(weight, pack), half(bias, pack)));
         conv->setPaddingNd(DimsHW(1, 1));
         conv->setStrideNd(DimsHW(stride, stride));
         conv->setName(name.c_str());
@@ -95,8 +104,9 @@ struct Network : Backend {
         if (!features)
             return !mask.stages && !mask.shift && !mask.c0 && mask.k == 1 && inputs[3].c == 1 && inputs[3].w == w && inputs[3].h == h;
         const Src& extra = parts[6].s[0];
-        return mask.stages == 1 && extra.stages == 1 && mask.shift == 2 && extra.shift == 2 && mask.c0 == 4 && extra.c0 == 5 && mask.k == 1
-            && extra.k == 1 && mask.w[0] == extra.w[0] && mask.h[0] == extra.h[0] && mask.w[1] == extra.w[1] && mask.h[1] == extra.h[1];
+        return inputs[3].c == feature_channels && inputs[3].w * 8 == w && inputs[3].h * 8 == h && mask.stages == 1 && extra.stages == 1
+            && mask.shift == 2 && extra.shift == 2 && mask.c0 == 4 && extra.c0 == 5 && mask.k == 1 && extra.k == 1 && mask.w[0] == extra.w[0]
+            && mask.h[0] == extra.h[0] && mask.w[1] == extra.w[1] && mask.h[1] == extra.h[1];
     }
 
     Leaf compose(const std::vector<Leaf>& inputs, const std::vector<Part>& parts, bool timed, int channels, int w, int h) override
@@ -299,7 +309,7 @@ struct Rife {
     {
         const auto hd = [](int64_t w, int64_t h) { return w * h >= 1280 * 720; };
         const bool large = hd(wide, high);
-        const auto name = folder / (engines + "dense-" + (large ? "hd-" : "sd-") + kind + ".engine");
+        const auto name = folder / (engines + "warp-" + (large ? "hd-" : "sd-") + kind + ".engine");
         monitor.base = base;
         monitor.span = span;
         const auto fits = [&](ICudaEngine& found) {

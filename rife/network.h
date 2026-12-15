@@ -174,6 +174,8 @@ struct Lowering {
     const Plan& plan;
     std::vector<Ref> values;
     std::vector<char> folded;
+    Leaf flow_sum, mask_sum;
+    std::vector<Leaf> flow_inputs, mask_inputs;
 
     Lowering(Backend& backend, const Model& model, const Plan& plan)
         : backend(backend)
@@ -445,7 +447,32 @@ struct Lowering {
         }
         if (at != channels || !w || !h || inputs.empty())
             throw std::runtime_error("the model has a value without a size");
-        return backend.compose(inputs, list, timed, channels, w, h);
+        const Part& part = list.front();
+        if (list.size() == 1 && part.kind == BLEND && paired_warp(list.data(), 1, channels, (int)inputs.size()) && inputs[1] == flow_sum
+            && inputs[3] == mask_sum && flow_inputs.back() == mask_inputs.back() && inputs[0].w == w && inputs[0].h == h && inputs[2].w == w
+            && inputs[2].h == h && inputs[0].c == inputs[2].c && (inputs[0].c == 3 || inputs[0].c == 7) && inputs[3].w == w
+            && inputs[3].h == h && !part.s[4].stages && !part.s[4].shift && !part.s[4].c0) {
+            inputs[1] = flow_inputs[0];
+            inputs[3] = flow_inputs[1];
+            if (mask_inputs.size() == 2)
+                inputs.push_back(mask_inputs[0]);
+            Part finish = { };
+            finish.kind = FINISH;
+            finish.n = 3;
+            return backend.compose(inputs, { finish }, false, channels, w, h);
+        }
+        const Leaf result = backend.compose(inputs, list, timed, channels, w, h);
+        if (list.size() == 1 && flow_update(part, (int)inputs.size()) && !part.s[part.terms - 1].stages && part.s[part.terms - 1].k == 1
+            && (inputs.size() == 1 || inputs[0].c == channels)) {
+            if (channels == 4 && !part.sigmoid && inputs.size() == 2) {
+                flow_sum = result;
+                flow_inputs = inputs;
+            } else if (channels == 1 && part.sigmoid) {
+                mask_sum = result;
+                mask_inputs = inputs;
+            }
+        }
+        return result;
     }
 
     Leaf input_of(const Ref& value)

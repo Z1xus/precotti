@@ -5,6 +5,10 @@
 #extension GL_EXT_shader_16bit_storage: require
 #endif
 
+#ifdef PYRAMID
+#define PAIRED 1
+#endif
+
 // the same layout as the parts of kernels.h
 struct Src
 {
@@ -355,6 +359,138 @@ void add_all(Src s, int x, int y, inout float acc[8])
 }
 #endif
 
+#ifdef FINISH
+void sample_image(bool second, vec2 pos, out vec3 values)
+{
+    int w = p.outw, h = p.outh;
+    ivec2 origin = ivec2(floor(pos));
+    ivec2 a = clamp(origin, ivec2(0), ivec2(w - 1, h - 1));
+    ivec2 b = clamp(origin + 1, ivec2(0), ivec2(w - 1, h - 1));
+    vec2 t = pos - vec2(a);
+    for (int i = 0; i < 3; i++)
+    {
+        int base = i * ((second ? p.m2 : p.m0) >> 1);
+        int l = base + a.y * w, r = base + b.y * w;
+        float ul = second ? float(in2[l + a.x]) : float(in0[l + a.x]);
+        float ur = second ? float(in2[l + b.x]) : float(in0[l + b.x]);
+        float dl = second ? float(in2[r + a.x]) : float(in0[r + a.x]);
+        float dr = second ? float(in2[r + b.x]) : float(in0[r + b.x]);
+        values[i] = stored((ul * (1.0 - t.x) + ur * t.x) * (1.0 - t.y) + (dl * (1.0 - t.x) + dr * t.x) * t.y);
+    }
+}
+
+void finish(int x, int y, int pixel, int stride)
+{
+    int cs = p.m3 >> 1;
+    int pos = ((y & 3) * cs + ((y + 2) >> 2) * ((p.outw >> 2) + 1) + ((x + 2) >> 2)) * 4 + (x & 3);
+    vec4 f;
+    for (int i = 0; i < 4; i++)
+        f[i] = stored(float(in1[pixel * 4 + i]) + float(in3[pos + i * 16 * cs]));
+    vec3 a, b;
+    sample_image(false, vec2(x, y) + f.xy, a);
+    sample_image(true, vec2(x, y) + f.zw, b);
+    float mask = float(in3[pos + 64 * cs]);
+#if NCH == 5
+    mask += float(in4[pixel]);
+#endif
+    float m = stored(1.0 / (1.0 + exp(-mask)));
+    float rest = stored(1.0 - m);
+    for (int i = 0; i < 3; i++)
+    {
+        int e = i * stride + pixel;
+        out_data[e >> 2][e & 3] = sfp(stored(a[i] * m) + stored(b[i] * rest));
+    }
+}
+#endif
+
+#ifdef UPDATE
+int phase(int x, int y, int pitch, int cs)
+{
+    return (((NCH == 1 ? 16 : 0) + (y & 3)) * cs + ((y + 2) >> 2) * pitch + ((x + 2) >> 2)) * 4 + (x & 3);
+}
+
+void update_flow(int x, int y, int pixel)
+{
+    const bool prev = parts[0].terms == 2;
+    const Src s = parts[0].s[prev ? 1 : 0];
+    const int pitch = (s.w[0] >> 2) + 1;
+    const int cs = (prev ? p.m1 : p.m0) >> 1;
+    int pos[4];
+    vec4 k;
+    if (s.stages == 0)
+    {
+        pos[0] = phase(x, y, pitch, cs);
+        k.x = s.k;
+    }
+    else
+    {
+        Tap tx = pick(x, s.sx[0], s.w[0]), ty = pick(y, s.sy[0], s.h[0]);
+        pos[0] = phase(tx.a, ty.a, pitch, cs);
+        pos[1] = phase(tx.b, ty.a, pitch, cs);
+        pos[2] = phase(tx.a, ty.b, pitch, cs);
+        pos[3] = phase(tx.b, ty.b, pitch, cs);
+        k = s.k * vec4(1.0 - tx.f, tx.f, 1.0 - tx.f, tx.f) * vec4(1.0 - ty.f, 1.0 - ty.f, ty.f, ty.f);
+    }
+    vec4 result;
+    for (int c = 0; c < NCH; c++)
+    {
+        float a = prev ? float(in0[pixel * NCH + c]) : 0.0;
+        int offset = c * 16 * cs;
+        float v = (prev ? float(in1[pos[0] + offset]) : float(in0[pos[0] + offset])) * k.x;
+        if (s.stages != 0)
+        {
+            float b = (prev ? float(in1[pos[1] + offset]) : float(in0[pos[1] + offset])) * k.y;
+            float d = (prev ? float(in1[pos[2] + offset]) : float(in0[pos[2] + offset])) * k.z;
+            float e = (prev ? float(in1[pos[3] + offset]) : float(in0[pos[3] + offset])) * k.w;
+            v = (v + b) + (d + e);
+        }
+        result[c] = a + v;
+    }
+#if NCH == 4
+    out_data[pixel] = sfpvec4(result);
+#else
+    out_data[pixel >> 2][pixel & 3] = sfp(result.x);
+#endif
+}
+#endif
+
+#ifdef PYRAMID
+void pyramid(int x, int y, out float mask, out float features[8])
+{
+    int cs = p.m3 >> 1;
+    Tap tx = pick(x, 0.5, p.outw / 2), ty = pick(y, 0.5, p.outh / 2);
+    int pos[4];
+    for (int j = 0; j < 4; j++)
+    {
+        int px = (j & 1) == 0 ? tx.a : tx.b;
+        int py = (j & 2) == 0 ? ty.a : ty.b;
+        pos[j] = ((py & 3) * cs + ((py + 2) >> 2) * ((p.outw >> 3) + 1) + ((px + 2) >> 2)) * 4 + (px & 3) + 64 * cs;
+    }
+    float d = 0.25 / parts[0].s[0].sx[0];
+    for (int i = 0; i < 9; i++)
+    {
+        vec4 v;
+        for (int j = 0; j < 4; j++)
+            v[j] = float(in3[pos[j] + i * 16 * cs]);
+        float val = 0.0;
+        for (int t = 0; t < 4; t++)
+        {
+            float ax = tx.f == 0.0 || tx.f == 1.0 ? tx.f : tx.f + ((t & 1) == 0 ? -d : d);
+            float ay = ty.f == 0.0 || ty.f == 1.0 ? ty.f : ty.f + ((t & 2) == 0 ? -d : d);
+            for (int j = 0; j < 4; j++)
+                val += v[j] * (((j & 1) == 0 ? 1.0 - ax : ax) * ((j & 2) == 0 ? 1.0 - ay : ay));
+        }
+        if (i == 0)
+            mask = val;
+        else
+            features[i - 1] = val;
+    }
+    mask *= 0.25;
+    for (int i = 0; i < 8; i++)
+        features[i] *= 0.25;
+}
+#endif
+
 #ifdef PAIRED
 void paired(int x, int y, int pixel, int stride)
 {
@@ -382,12 +518,17 @@ void paired(int x, int y, int pixel, int stride)
         return;
     }
     warp(parts[1].s[0], parts[1].s[1], x, y, 0, n, b);
+#ifdef PYRAMID
+    pyramid(x, y, m[0], features);
+#else
     add(parts[NCH == 28 ? 5 : 3].s[0], x, y, 0, 1, m);
+    if (NCH == 28)
+        add(parts[6].s[0], x, y, 0, 8, features);
+#endif
     add(parts[NCH == 28 ? 7 : 4].s[0], x, y, 0, 4, flow);
     out_data[pixel] = sfpvec4(a[0], a[1], a[2], b[0]);
     if (NCH == 28)
     {
-        add(parts[6].s[0], x, y, 0, 8, features);
         out_data[stride + pixel] = sfpvec4(b[1], b[2], a[3], a[4]);
         out_data[2 * stride + pixel] = sfpvec4(a[5], a[6], b[3], b[4]);
         out_data[3 * stride + pixel] = sfpvec4(b[5], b[6], p.time, m[0]);
@@ -412,7 +553,11 @@ void main()
     const int pixel = y * p.outw + x;
     const int stride = p.om >> 1;
 
-#ifdef PAIRED
+#ifdef FINISH
+    finish(x, y, pixel, stride);
+#elif defined(UPDATE)
+    update_flow(x, y, pixel);
+#elif defined(PAIRED)
     paired(x, y, pixel, stride);
 #elif defined(SIMPLE)
     {
