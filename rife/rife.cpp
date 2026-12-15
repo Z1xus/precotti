@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -17,6 +18,7 @@
 #include "gpu.h"
 #include "graph.h"
 #include "net.h"
+#include "pipelinecache.h"
 
 #include "yuv_in.comp.hex.h"
 #include "yuv_out.comp.hex.h"
@@ -147,6 +149,7 @@ struct Rife {
     ncnn::VulkanDevice* gpu = nullptr;
     ncnn::Option opt;
     Graph graph;
+    std::filesystem::path pending_cache;
     // two frames keep the gpu busy, one runs alone after the gpu ran out of memory
     std::mutex busy;
     std::condition_variable room;
@@ -318,6 +321,9 @@ struct Rife {
                 heap = index;
             }
         }
+        const auto path = std::filesystem::u8path(folder) / "vulkan.cache";
+        if (!gpu->info.bug_corrupted_online_pipeline_cache() && gpu->get_pipeline_cache()->load_cache(path.c_str()) != 0)
+            pending_cache = path;
         logged.clear();
         // the newer models take the picture in larger steps of size
         padding = folder.find("rife-v4.25-lite") != std::string::npos ? 128
@@ -351,6 +357,11 @@ struct Rife {
             // lowering uploads weights and tables
             const std::lock_guard<std::mutex> hold(queue);
             graph.lower((w + padding - 1) / padding * padding, (h + padding - 1) / padding * padding);
+            if (!pending_cache.empty()) {
+                gpu->get_pipeline_cache()->save_cache(pending_cache.c_str());
+                pending_cache.clear();
+                logged.clear();
+            }
         }
         // ncnn copies a mat in blocks of 16 bytes
         const auto word = [](int bytes) { return (bytes + 15) / 16 * 16; };
