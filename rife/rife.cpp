@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "command.h"
+#include "devices.h"
 #include "gpu.h"
 #include "graph.h"
 #include "net.h"
@@ -86,7 +88,8 @@ constexpr int64_t SUBMIT_MACS = 4LL << 30;
 
 thread_local std::string failure;
 // the nvidia driver loses the gpu when frames run on several queues, also from two rifes
-std::mutex queue;
+std::mutex lock;
+std::map<int, std::mutex> queues;
 // the last ncnn log line tells why a call failed
 thread_local std::string logged;
 
@@ -147,6 +150,7 @@ struct Held {
 
 struct Rife {
     ncnn::VulkanDevice* gpu = nullptr;
+    std::mutex* queue = nullptr;
     ncnn::Option opt;
     Graph graph;
     std::filesystem::path pending_cache;
@@ -294,9 +298,16 @@ struct Rife {
         return pipeline;
     }
 
-    bool load(const std::string& folder)
+    bool load(const std::string& folder, int index, bool first)
     {
-        gpu = ncnn::get_gpu_device(pick());
+        {
+            const std::lock_guard<std::mutex> guard(lock);
+            queue = &queues[index];
+        }
+        const std::lock_guard<std::mutex> hold(*queue);
+        gpu = ncnn::get_gpu_device(index);
+        if (!gpu)
+            return false;
         opt.use_vulkan_compute = true;
         // the shaders of the graph read halves only from fp16 storage
         opt.use_fp16_storage = opt.use_fp16_packed = gpu->info.support_fp16_storage();
@@ -321,7 +332,7 @@ struct Rife {
                 heap = index;
             }
         }
-        const auto path = std::filesystem::u8path(folder) / "vulkan-3.cache";
+        const auto path = std::filesystem::u8path(folder) / (first ? "vulkan-3.cache" : "vulkan-3-" + std::to_string(index) + ".cache");
         if (!gpu->info.bug_corrupted_online_pipeline_cache() && gpu->get_pipeline_cache()->load_cache(path.c_str()) != 0)
             pending_cache = path;
         logged.clear();
@@ -355,7 +366,7 @@ struct Rife {
         half = !yuv444;
         {
             // lowering uploads weights and tables
-            const std::lock_guard<std::mutex> hold(queue);
+            const std::lock_guard<std::mutex> hold(*queue);
             graph.lower((w + padding - 1) / padding * padding, (h + padding - 1) / padding * padding);
             if (!pending_cache.empty()) {
                 gpu->get_pipeline_cache()->save_cache(pending_cache.c_str());
@@ -502,7 +513,7 @@ struct Rife {
             const auto submit = [&](bool more) {
                 if (!std::exchange(waited, true) && (gone = settle()))
                     return 1;
-                const std::lock_guard<std::mutex> hold(queue);
+                const std::lock_guard<std::mutex> hold(*queue);
                 const int failed = cmd.submit_and_wait();
                 if (failed)
                     dead = true;
@@ -594,14 +605,14 @@ struct Rife {
     }
 };
 
-std::mutex lock;
-std::set<Rife*> alive;
+using Group = Devices<Rife>;
+std::set<Group*> alive;
 
 // ncnn destroys the gpu at exit, and the nvidia driver corrupted its heap when pipelines were still alive then
 void release()
 {
     const std::lock_guard<std::mutex> guard(lock);
-    for (Rife* rife : alive)
+    for (Group* rife : alive)
         delete rife;
     alive.clear();
 }
@@ -645,16 +656,25 @@ EXPORT void* rife_create(const char* models)
         // exit handlers run in reverse, so this one runs before the one of ncnn
         static const int registered = atexit(release);
         (void)registered;
-        Rife* rife = new Rife;
-        if (!rife->load(models)) {
-            delete rife;
+        auto group = std::make_unique<Group>();
+        const int first = pick();
+        const int count = ncnn::get_gpu_count();
+        for (int i = 0; i < count; i++) {
+            const int index = (first + i) % count;
+            if (i && ncnn::get_gpu_info(index).type() == 3)
+                continue;
+            auto rife = std::make_unique<Rife>();
+            if (guard([&] { return rife->load(models, index, !i); }, false))
+                group->add(std::move(rife));
+        }
+        if (!group->count()) {
             if (failure.empty())
                 failure = "rife could not load its model on the gpu";
             return nullptr;
         }
         const std::lock_guard<std::mutex> hold(lock);
-        alive.insert(rife);
-        return rife;
+        alive.insert(group.get());
+        return group.release();
     }, nullptr);
 }
 
@@ -668,22 +688,33 @@ EXPORT void rife_shutdown()
 // the model is lowered for the size of the picture
 EXPORT int rife_prepare(void* rife, int width, int height, int bt601, int full, int yuv444, void (*)(void*, float), void*)
 {
-    return guard([&] {
-        ((Rife*)rife)->prepare(width, height, bt601, full, yuv444);
-        return 0;
-    }, 1);
+    return ((Group*)rife)->prepare([&](Rife& engine) {
+        return guard(
+            [&] {
+                engine.prepare(width, height, bt601, full, yuv444);
+                return 2;
+            },
+            0);
+    });
 }
 
 EXPORT int rife_process(void* rife, const Picture* first, const Picture* second, float time, const Picture* output)
 {
-    return guard([&] { return ((Rife*)rife)->process(*first, *second, time, *output); }, 1);
+    return ((Group*)rife)->process([&](Rife& engine) { return guard([&] { return engine.process(*first, *second, time, *output); }, 1); });
+}
+
+EXPORT int rife_devices(void* rife, int* slots)
+{
+    auto& group = *(Group*)rife;
+    *slots = group.capacity();
+    return group.count();
 }
 
 EXPORT void rife_destroy(void* rife)
 {
     const std::lock_guard<std::mutex> guard(lock);
-    alive.erase((Rife*)rife);
-    delete (Rife*)rife;
+    alive.erase((Group*)rife);
+    delete (Group*)rife;
 }
 
 EXPORT const char* rife_error()

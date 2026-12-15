@@ -79,6 +79,9 @@ struct Logger : ILogger {
 int32_t (*library_version)();
 void* (*create_builder)(void*, int32_t);
 void* (*create_runtime)(void*, int32_t);
+int (*cuda_device_count)(int*);
+int (*cuda_get_device)(int*);
+int (*cuda_set_device)(int);
 int (*cuda_malloc)(void**, size_t);
 int (*cuda_free)(void*);
 int (*cuda_mem_info)(size_t*, size_t*);
@@ -236,14 +239,16 @@ bool load_libraries()
         return false;
     }
     loaded = bind(create_builder, infer, "createInferBuilder_INTERNAL") && bind(create_runtime, infer, "createInferRuntime_INTERNAL")
-        && bind(plugin_registry, infer, "getPluginRegistry") && bind(cuda_malloc, cuda, "cudaMalloc") && bind(cuda_free, cuda, "cudaFree")
-        && bind(cuda_mem_info, cuda, "cudaMemGetInfo") && bind(cuda_malloc_host, cuda, "cudaMallocHost") && bind(cuda_free_host, cuda, "cudaFreeHost")
-        && bind(cuda_memcpy, cuda, "cudaMemcpyAsync") && bind(cuda_stream_create, cuda, "cudaStreamCreateWithFlags")
-        && bind(cuda_stream_destroy, cuda, "cudaStreamDestroy") && bind(cuda_stream_wait, cuda, "cudaStreamSynchronize")
-        && bind(cuda_event_create, cuda, "cudaEventCreateWithFlags") && bind(cuda_event_record, cuda, "cudaEventRecord")
-        && bind(cuda_event_wait, cuda, "cudaEventSynchronize") && bind(cuda_event_destroy, cuda, "cudaEventDestroy")
-        && bind(cuda_stream_wait_event, cuda, "cudaStreamWaitEvent") && bind(cuda_library_load, cuda, "cudaLibraryLoadData")
-        && bind(cuda_library_kernel, cuda, "cudaLibraryGetKernel") && bind(cuda_launch, cuda, "cudaLaunchKernel");
+        && bind(plugin_registry, infer, "getPluginRegistry") && bind(cuda_device_count, cuda, "cudaGetDeviceCount")
+        && bind(cuda_get_device, cuda, "cudaGetDevice") && bind(cuda_set_device, cuda, "cudaSetDevice") && bind(cuda_malloc, cuda, "cudaMalloc")
+        && bind(cuda_free, cuda, "cudaFree") && bind(cuda_mem_info, cuda, "cudaMemGetInfo") && bind(cuda_malloc_host, cuda, "cudaMallocHost")
+        && bind(cuda_free_host, cuda, "cudaFreeHost") && bind(cuda_memcpy, cuda, "cudaMemcpyAsync")
+        && bind(cuda_stream_create, cuda, "cudaStreamCreateWithFlags") && bind(cuda_stream_destroy, cuda, "cudaStreamDestroy")
+        && bind(cuda_stream_wait, cuda, "cudaStreamSynchronize") && bind(cuda_event_create, cuda, "cudaEventCreateWithFlags")
+        && bind(cuda_event_record, cuda, "cudaEventRecord") && bind(cuda_event_wait, cuda, "cudaEventSynchronize")
+        && bind(cuda_event_destroy, cuda, "cudaEventDestroy") && bind(cuda_stream_wait_event, cuda, "cudaStreamWaitEvent")
+        && bind(cuda_library_load, cuda, "cudaLibraryLoadData") && bind(cuda_library_kernel, cuda, "cudaLibraryGetKernel")
+        && bind(cuda_launch, cuda, "cudaLaunchKernel");
     if (loaded) {
         // the first call makes the context
         void* library = nullptr;
@@ -266,6 +271,7 @@ struct Monitor : IProgressMonitor {
     void (*report)(void*, float) = nullptr;
     void* user = nullptr;
     float base = 0, span = 1;
+    int index = 0, count = 1;
     int steps = 0;
     float done = 0;
 
@@ -283,7 +289,7 @@ struct Monitor : IProgressMonitor {
     bool stepComplete(const char* name, int32_t step) noexcept override
     {
         if (report && timing(name) && steps > 0)
-            report(user, base + span * std::min(done + 0.5f * (step + 1) / steps, 1.f));
+            report(user, (index + base + span * std::min(done + 0.5f * (step + 1) / steps, 1.f)) / count);
         return true;
     }
 
@@ -379,8 +385,8 @@ std::vector<char> build(const std::filesystem::path& name, const std::filesystem
 }
 
 // the engine from its file, or built and kept in it
-ICudaEngine* load_engine(
-    IRuntime* runtime, const std::filesystem::path& name, const Edit& edit, const std::function<bool(ICudaEngine&)>& fits, Monitor& monitor)
+ICudaEngine* load_engine(IRuntime* runtime, const std::filesystem::path& name, const std::string& suffix, const Edit& edit,
+    const std::function<bool(ICudaEngine&)>& fits, Monitor& monitor)
 {
     // two builds at once need twice the gpu memory, and one that waits can load the engine of the other
     static std::mutex building;
@@ -392,7 +398,7 @@ ICudaEngine* load_engine(
         engine = nullptr;
     }
     if (!engine) {
-        plan = build(name, name.parent_path().parent_path() / "timing.cache", edit, monitor);
+        plan = build(name, name.parent_path().parent_path() / ("timing" + suffix + ".cache"), edit, monitor);
         if (!plan.empty()) {
             if (ICudaEngine* made = runtime->deserializeCudaEngine(plan.data(), plan.size())) {
                 delete engine;

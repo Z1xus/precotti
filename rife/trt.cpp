@@ -6,6 +6,7 @@
 #include <mutex>
 #include <stdexcept>
 
+#include "devices.h"
 #include "glue.h"
 #include "network.h"
 
@@ -36,17 +37,18 @@ struct Network : Backend {
 
     Weights half(const std::vector<float>& numbers, bool pack = false)
     {
-        keep.emplace_back(numbers.size());
-        const size_t block = pack ? numbers.size() / feature_channels : 0;
-        const size_t plain = pack ? feature_start * block : numbers.size();
+        const size_t count = numbers.size();
+        keep.emplace_back(count);
+        const size_t block = pack ? count / feature_channels : 0;
+        const size_t plain = block ? feature_start * block : count;
         for (size_t i = 0; i < plain; i++)
             keep.back()[i] = float_to_half(numbers[i]);
-        for (size_t i = plain; i < numbers.size(); i++) {
+        for (size_t i = plain; i < count; i++) {
             const size_t c = (i - plain) / block;
             const size_t dest = feature_start + (c % phase_count) * 8 + c / phase_count;
             keep.back()[dest * block + i % block] = float_to_half(numbers[i]);
         }
-        return Weights { DataType::kHALF, keep.back().data(), (int64_t)numbers.size() };
+        return Weights { DataType::kHALF, keep.back().data(), (int64_t)count };
     }
 
     Leaf wrap(ITensor* tensor, int c, int h, int w)
@@ -185,7 +187,31 @@ struct Slot {
     }
 };
 
+struct OnDevice {
+    int previous = -1;
+    bool ready;
+
+    explicit OnDevice(int index)
+    {
+        int current;
+        ready = cuda_ok(cuda_get_device(&current));
+        if (ready && current != index) {
+            ready = cuda_ok(cuda_set_device(index));
+            if (ready)
+                previous = current;
+        }
+    }
+
+    ~OnDevice()
+    {
+        if (previous >= 0)
+            cuda_set_device(previous);
+    }
+};
+
 struct Rife {
+    int device = 0;
+    std::string suffix;
     std::filesystem::path folder;
     Monitor monitor;
     IRuntime* runtime = nullptr;
@@ -214,6 +240,7 @@ struct Rife {
 
     ~Rife()
     {
+        OnDevice active(device);
         slots.clear();
         held.clear();
         pool.clear();
@@ -309,7 +336,7 @@ struct Rife {
     {
         const auto hd = [](int64_t w, int64_t h) { return w * h >= 1280 * 720; };
         const bool large = hd(wide, high);
-        const auto name = folder / (engines + "warp-" + (large ? "hd-" : "sd-") + kind + ".engine");
+        const auto name = folder / (engines + "warp" + suffix + (large ? "-hd-" : "-sd-") + kind + ".engine");
         monitor.base = base;
         monitor.span = span;
         const auto fits = [&](ICudaEngine& found) {
@@ -317,7 +344,7 @@ struct Rife {
                        top = found.getProfileShape(input, 0, OptProfileSelector::kMAX);
             return low.d[2] <= high && low.d[3] <= wide && top.d[2] >= high && top.d[3] >= wide;
         };
-        return load_engine(runtime, name, edit, fits, monitor);
+        return load_engine(runtime, name, suffix, edit, fits, monitor);
     }
 
     template <class F>
@@ -616,37 +643,66 @@ EXPORT void* rife_create(const char* models)
             forget();
             if (!load_libraries())
                 return nullptr;
-            Rife* rife = new Rife;
-            rife->folder = std::filesystem::u8path(models);
-            return rife;
+            int count = 0;
+            if (!cuda_ok(cuda_device_count(&count)) || count < 1)
+                return nullptr;
+            auto group = std::make_unique<Devices<Rife>>();
+            for (int i = 0; i < count; i++) {
+                auto engine = std::make_unique<Rife>();
+                engine->folder = std::filesystem::u8path(models);
+                engine->device = i;
+                if (i)
+                    engine->suffix = "-gpu" + std::to_string(i);
+                group->add(std::move(engine));
+            }
+            return group.release();
         },
         nullptr);
 }
 
 EXPORT int rife_prepare(void* rife, int width, int height, int bt601, int full, int yuv444, void (*report)(void*, float), void* user)
 {
-    Rife* self = (Rife*)rife;
-    return guard(
-        [&] {
-            self->monitor.report = report;
-            self->monitor.user = user;
-            const bool ready = self->prepare(width, height, bt601, full, yuv444);
-            self->monitor.report = nullptr;
-            return ready ? 0 : 1;
-        },
-        1);
+    auto& group = *(Devices<Rife>*)rife;
+    int index = 0;
+    return group.prepare([&](Rife& engine) {
+        engine.monitor.index = index++;
+        engine.monitor.count = group.count();
+        return guard(
+            [&] {
+                OnDevice active(engine.device);
+                if (!active.ready)
+                    return 0;
+                engine.monitor.report = report;
+                engine.monitor.user = user;
+                const bool ready = engine.prepare(width, height, bt601, full, yuv444);
+                engine.monitor.report = nullptr;
+                return ready ? (int)engine.slots.size() : 0;
+            },
+            0);
+    });
 }
 
 // thread safe
 EXPORT int rife_process(void* rife, const Picture* first, const Picture* second, float time, const Picture* output)
 {
-    return guard([&] { return ((Rife*)rife)->process(*first, *second, time, *output); }, 1);
+    return ((Devices<Rife>*)rife)->process([&](Rife& engine) {
+        return guard(
+            [&] {
+                OnDevice active(engine.device);
+                return active.ready ? engine.process(*first, *second, time, *output) : 1;
+            },
+            1);
+    });
 }
 
-EXPORT void rife_destroy(void* rife)
+EXPORT int rife_devices(void* rife, int* slots)
 {
-    delete (Rife*)rife;
+    auto& group = *(Devices<Rife>*)rife;
+    *slots = group.capacity();
+    return group.count();
 }
+
+EXPORT void rife_destroy(void* rife) { delete (Devices<Rife>*)rife; }
 
 EXPORT const char* rife_error()
 {
