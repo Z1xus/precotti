@@ -575,9 +575,9 @@ struct Rife {
         const void* rgb = slot.device + result;
         void* sink = slot.device;
         void* out[] = { &rgb, &sink, &args };
-        const unsigned count = (unsigned)(width * height + (width >> half) * (height >> half));
+        const unsigned w = (width + half) >> half, h = (height + half) >> half;
         uint8_t* host = slot.host + 2 * align(bytes);
-        if (cuda_launch(kernels.yuv_out, { (count + 255) / 256, 1, 1 }, { 256, 1, 1 }, out, 0, slot.stream)
+        if (cuda_launch(kernels.yuv_out, { (w + 31) / 32, (h + 7) / 8, 1 }, { 32, 8, 1 }, out, 0, slot.stream)
             || cuda_memcpy(host, slot.device, bytes, TO_HOST, slot.stream) || cuda_event_record(slot.done, slot.stream) || cuda_event_wait(slot.done))
             return false;
         clean.done = true;

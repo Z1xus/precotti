@@ -155,8 +155,11 @@ public:
         const Dim3 block = { 32, 4, 1 }, grid = { (unsigned)(args.out.w + 31) / 32, (unsigned)(args.out.h + 3) / 4, 1 };
         if (parts[0].kind == FINISH)
             return cuda_launch(kernels.finish, grid, block, list, 0, stream);
-        if (update && (shape.inputs == 1 || args.in[0].ps == 1))
-            return cuda_launch(kernels.update, grid, block, list, 0, stream);
+        if (update && (shape.inputs == 1 || args.in[0].ps == 1)) {
+            args.scale = quad ? 2 : 1;
+            const Dim3 tiles = quad ? Dim3 { (grid.x + 1) / 2, (grid.y + 1) / 2, 1 } : grid;
+            return cuda_launch(kernels.update, tiles, block, list, 0, stream);
+        }
         args.scale = scale;
         if (paired && args.in[0].ps == 1 && args.in[1].ps == 1 && args.in[2].ps == 1
             && (shape.channels == 3 || (args.out.ps > 1 && args.time)))
@@ -178,7 +181,7 @@ private:
     std::vector<char> spec;
     Shape shape = { };
     std::vector<Part> parts;
-    bool paired = false, update = false;
+    bool paired = false, update = false, quad = false;
     int scale = 0;
     Part* device = nullptr;
     int fitted[2] = { 0, 0 };
@@ -224,6 +227,11 @@ private:
         // the kernels run in other streams
         if (cuda_memcpy(device, moved.data(), moved.size() * sizeof(Part), TO_DEVICE, nullptr) || cuda_stream_wait(nullptr))
             return false;
+        if (update && shape.channels == 4) {
+            const Src& s = moved[0].s[shape.inputs - 1];
+            quad = s.stages == 1 && s.sx[0] == s.sy[0] && (s.sx[0] == 0.25f || s.sx[0] == 0.125f || s.sx[0] == 0.0625f) && width % 2 == 0
+                && height % 2 == 0;
+        }
         fitted[0] = width;
         fitted[1] = height;
         return true;

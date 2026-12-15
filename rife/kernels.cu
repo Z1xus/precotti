@@ -648,12 +648,47 @@ template <int N> __device__ void update_flow(const Compose& p, int x, int y)
     }
 }
 
+__device__ void update_quad(const Compose& p, int x, int y)
+{
+    const bool prev = p.parts[0].terms == 2;
+    const Src& s = p.parts[0].s[prev ? 1 : 0];
+    const Bind& b = prev ? p.in[1] : p.in[0];
+    const Tap tx = pick(x, s.sx[0], s.w[0]), ty = pick(y, s.sy[0], s.h[0]);
+    const int at[] = { phase(b, tx.a, ty.a), phase(b, tx.b, ty.a), phase(b, tx.a, ty.b), phase(b, tx.b, ty.b) };
+    const float next_x = tx.f > 0 && tx.f < 1 ? tx.f + s.sx[0] : tx.f;
+    const float next_y = ty.f > 0 && ty.f < 1 ? ty.f + s.sy[0] : ty.f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const half* q = (const half*)b.data + i * 16 * b.cs;
+        const float ul = to_float(q[at[0]]), ur = to_float(q[at[1]]), dl = to_float(q[at[2]]), dr = to_float(q[at[3]]);
+#pragma unroll
+        for (int row = 0; row < 2; row++) {
+            const int pixel = (y + row) * p.out.w + x;
+            const unsigned last = prev ? ((const unsigned*)p.in[0].data)[(i * p.in[0].cs + pixel) / 2] : 0;
+            const float v = row ? next_y : ty.f;
+            float pair[2];
+#pragma unroll
+            for (int col = 0; col < 2; col++) {
+                const float u = col ? next_x : tx.f;
+                const float left = s.k * (1.f - u), right = s.k * u;
+                pair[col] = (ul * (left * (1.f - v)) + ur * (right * (1.f - v))) + (dl * (left * v) + dr * (right * v));
+                if (prev)
+                    pair[col] += to_float((half)(last >> (col * 16)));
+            }
+            ((unsigned*)p.out.data)[(i * p.out.cs + pixel) / 2] = bits(pair[0], pair[1]);
+        }
+    }
+}
+
 extern "C" __global__ void update(Compose p)
 {
     const int x = thread_x(), y = thread_y();
     if (x >= p.out.w || y >= p.out.h)
         return;
-    if (p.channels == 1)
+    if (p.scale == 2) {
+        if (2 * x < p.out.w && 2 * y < p.out.h)
+            update_quad(p, 2 * x, 2 * y);
+    } else if (p.channels == 1)
         update_flow<1>(p, x, y);
     else
         update_flow<4>(p, x, y);
@@ -722,11 +757,6 @@ __device__ float chroma(const Yuv& p, const byte* data, int plane, int x, int y)
     return (mix(top, bottom, fy) - 128.f) * p.chroma_scale;
 }
 
-__device__ float rgb(const Yuv& p, const half* data, int c, int x, int y)
-{
-    return clamp(to_float(data[c * p.cstep + y * p.padw + x]), 0.f, 1.f);
-}
-
 }
 
 extern "C" __global__ void yuv_in(const byte* data, half* out, Yuv p)
@@ -743,29 +773,43 @@ extern "C" __global__ void yuv_in(const byte* data, half* out, Yuv p)
     out[2 * p.cstep + at] = to_half(clamp(luma + p.b_u * u, 0.f, 1.f));
 }
 
-extern "C" __global__ void yuv_out(const half* data, byte* out, Yuv p)
+template <int B> __device__ void convert(const half* data, byte* out, const Yuv& p)
 {
-    const int i = thread_x();
-    if (i < p.w * p.h) {
-        const int x = i % p.w, y = i / p.w;
-        const float luma = (p.k_r * rgb(p, data, 0, x, y) + p.k_g * rgb(p, data, 1, x, y) + p.k_b * rgb(p, data, 2, x, y)) * p.luma_range + p.luma;
-        out[i] = (byte)clamp(luma + 0.5f, 0.f, 255.f);
+    const int cx = thread_x(), cy = thread_y();
+    const int x = B * cx, y = B * cy;
+    if (x >= p.w || y >= p.h)
         return;
-    }
-    const int cw = p.w >> p.sub, j = i - p.w * p.h;
-    if (j >= cw * (p.h >> p.sub))
-        return;
-    const int block = 1 << p.sub, x = j % cw * block, y = j / cw * block;
     float u = 0.f, v = 0.f;
-    for (int dy = 0; dy < block; dy++) {
-        for (int dx = 0; dx < block; dx++) {
-            const float r = rgb(p, data, 0, x + dx, y + dy), g = rgb(p, data, 1, x + dx, y + dy), b = rgb(p, data, 2, x + dx, y + dy);
+#pragma unroll
+    for (int dy = 0; dy < B; dy++) {
+        const half* row = data + (y + dy) * p.padw + x;
+        const unsigned r2 = B == 2 ? *(const unsigned*)row : row[0];
+        const unsigned g2 = B == 2 ? *(const unsigned*)(row + p.cstep) : row[p.cstep];
+        const unsigned b2 = B == 2 ? *(const unsigned*)(row + 2 * p.cstep) : row[2 * p.cstep];
+#pragma unroll
+        for (int dx = 0; dx < B; dx++) {
+            const float r = clamp(to_float((half)(r2 >> (16 * dx))), 0.f, 1.f);
+            const float g = clamp(to_float((half)(g2 >> (16 * dx))), 0.f, 1.f);
+            const float b = clamp(to_float((half)(b2 >> (16 * dx))), 0.f, 1.f);
             const float luma = p.k_r * r + p.k_g * g + p.k_b * b;
+            if (x + dx < p.w && y + dy < p.h)
+                out[(y + dy) * p.w + x + dx] = (byte)clamp(luma * p.luma_range + p.luma + 0.5f, 0.f, 255.f);
             u += (b - luma) * p.u_b;
             v += (r - luma) * p.v_r;
         }
     }
-    const float mean = 1.f / (float)(block * block);
-    out[p.u + j] = (byte)clamp(u * mean * p.chroma_range + 128.f + 0.5f, 0.f, 255.f);
-    out[p.v + j] = (byte)clamp(v * mean * p.chroma_range + 128.f + 0.5f, 0.f, 255.f);
+    if (x + B > p.w || y + B > p.h)
+        return;
+    const int j = cy * (p.w / B) + cx;
+    const float mean = 1.f / (B * B);
+    out[p.u + j] = (byte)clamp(__builtin_fmaf(u * mean, p.chroma_range, 128.f) + 0.5f, 0.f, 255.f);
+    out[p.v + j] = (byte)clamp(__builtin_fmaf(v * mean, p.chroma_range, 128.f) + 0.5f, 0.f, 255.f);
+}
+
+extern "C" __global__ void yuv_out(const half* data, byte* out, Yuv p)
+{
+    if (p.sub)
+        convert<2>(data, out, p);
+    else
+        convert<1>(data, out, p);
 }
