@@ -1,8 +1,6 @@
 // the steps between two convolutions in one pass: resize, move by a flow, blend, shuffle and the math of each pixel
 // the same math as compose in kernels.cu, on the tensors of ncnn
 
-#version 450
-
 #if NCNN_fp16_storage
 #extension GL_EXT_shader_16bit_storage: require
 #endif
@@ -75,13 +73,13 @@ layout (push_constant) uniform parameter
     float time;
 } p;
 
-// 1 for a step of one part that sums its sources, with the channels of the part
-layout (constant_id = 0) const int SIMPLE = 0;
-layout (constant_id = 1) const int NCH = 1;
-
 shared float tile[8][128];
 
 // a source is read from one of the inputs, the block runs with the buffer and the steps of its input
+#if defined(SIMPLE) || defined(LINEAR)
+#define INPUTS(BLOCK) \
+    if (s.from == 0) { BLOCK(in0, p.m0) } else { BLOCK(in1, p.m1) }
+#else
 #define INPUTS(BLOCK) \
     switch (s.from) \
     { \
@@ -98,6 +96,7 @@ shared float tile[8][128];
     case 10: BLOCK(in10, p.m10) break; \
     default: BLOCK(in11, p.m11) break; \
     }
+#endif
 
 // where channel q of a pixel lies in a tensor, a pack holds four channels
 #define AT(M, q, pixel) (((M) & 1) != 0 ? ((((q) >> 2) * ((M) >> 1) + (pixel)) * 4 + ((q) & 3)) : ((q) * ((M) >> 1) + (pixel)))
@@ -150,7 +149,18 @@ void gather(Src s, int x, int y, float weight, int lo, int count, inout float ac
     const int sh = s.shuffle;
     const int q = (s.c0 * sh + (y & (sh - 1))) * sh + (x & (sh - 1)) + lo * sh * sh;
     const int pixel = (y >> s.shift) * (s.w[0] >> s.shift) + (x >> s.shift);
+#ifndef PAIRED
     INPUTS(GATHER)
+#else
+    if (s.from == 1)
+    {
+        GATHER(in1, p.m1)
+    }
+    else
+    {
+        GATHER(in3, p.m3)
+    }
+#endif
 }
 
 void add(Src s, int x, int y, int lo, int count, inout float acc[8])
@@ -219,7 +229,11 @@ void warp(Src t, Src f, int x, int y, int lo, int count, inout float acc[8])
         vec2 flow;
         {
             const Src s = f;
+#ifndef PAIRED
             INPUTS(FLOW)
+#else
+            FLOW(in1, p.m1)
+#endif
         }
         const float sx = float(px) + flow.x;
         const float sy = float(py) + flow.y;
@@ -242,10 +256,22 @@ void warp(Src t, Src f, int x, int y, int lo, int count, inout float acc[8])
         }
         const Src s = t;
         // nested like vulkan: a flow far outside the image gives weights far outside 0 to 1
+#ifndef PAIRED
         INPUTS(MOVE)
+#else
+        if (s.from == 0)
+        {
+            MOVE(in0, p.m0)
+        }
+        else
+        {
+            MOVE(in2, p.m2)
+        }
+#endif
     }
 }
 
+#ifdef SIMPLE
 // the four samples of a bilinear resize and their weights
 void samples(Src s, int stage, int x, int y, float k, out int px[4], out int py[4], out float weight[4])
 {
@@ -320,6 +346,52 @@ void add_all(Src s, int x, int y, inout float acc[8])
         sum_of(s, px, py, weight, acc);
     }
 }
+#endif
+
+#ifdef PAIRED
+void paired(int x, int y, int pixel, int stride)
+{
+    const int n = NCH == 28 ? 7 : 3;
+    float a[8], b[8], m[8], flow[8], features[8];
+    for (int i = 0; i < 8; i++)
+    {
+        a[i] = 0.0;
+        b[i] = 0.0;
+        m[i] = 0.0;
+        flow[i] = 0.0;
+        features[i] = 0.0;
+    }
+    warp(parts[0].s[0], parts[0].s[1], x, y, 0, n, a);
+    if (NCH == 3)
+    {
+        warp(parts[0].s[2], parts[0].s[3], x, y, 0, n, b);
+        add(parts[0].s[4], x, y, 0, 1, m);
+        const float rest = stored(1.0 - m[0]);
+        for (int i = 0; i < 3; i++)
+        {
+            const int e = i * stride + pixel;
+            out_data[e >> 2][e & 3] = sfp(stored(stored(a[i]) * m[0]) + stored(stored(b[i]) * rest));
+        }
+        return;
+    }
+    warp(parts[1].s[0], parts[1].s[1], x, y, 0, n, b);
+    add(parts[NCH == 28 ? 5 : 3].s[0], x, y, 0, 1, m);
+    add(parts[NCH == 28 ? 7 : 4].s[0], x, y, 0, 4, flow);
+    out_data[pixel] = sfpvec4(a[0], a[1], a[2], b[0]);
+    if (NCH == 28)
+    {
+        add(parts[6].s[0], x, y, 0, 8, features);
+        out_data[stride + pixel] = sfpvec4(b[1], b[2], a[3], a[4]);
+        out_data[2 * stride + pixel] = sfpvec4(a[5], a[6], b[3], b[4]);
+        out_data[3 * stride + pixel] = sfpvec4(b[5], b[6], p.time, m[0]);
+        out_data[4 * stride + pixel] = sfpvec4(features[0], features[1], features[2], features[3]);
+        out_data[5 * stride + pixel] = sfpvec4(features[4], features[5], features[6], features[7]);
+    }
+    else
+        out_data[stride + pixel] = sfpvec4(b[1], b[2], p.time, m[0]);
+    out_data[(NCH == 28 ? 6 : 2) * stride + pixel] = sfpvec4(flow[0], flow[1], flow[2], flow[3]);
+}
+#endif
 
 void main()
 {
@@ -333,7 +405,9 @@ void main()
     const int pixel = y * p.outw + x;
     const int stride = p.om >> 1;
 
-    if (SIMPLE != 0)
+#ifdef PAIRED
+    paired(x, y, pixel, stride);
+#elif defined(SIMPLE)
     {
         float acc[8];
         for (int i = 0; i < 8; i++)
@@ -357,9 +431,8 @@ void main()
                     out_data[k * stride + pixel] = sfpvec4(acc[k * 4] + constant, acc[k * 4 + 1] + constant, acc[k * 4 + 2] + constant, acc[k * 4 + 3] + constant);
             }
         }
-        return;
     }
-
+#else
     for (int base = 0; base < p.channels; base += 8)
     {
         for (int i = 0; i < 8; i++)
@@ -369,7 +442,11 @@ void main()
             const int out_c = parts[n].out_c;
             if (out_c >= base + 8 || out_c + parts[n].n <= base)
                 continue;
+#ifdef LINEAR
+            const int kind = 0;
+#else
             const int kind = parts[n].kind;
+#endif
             const int lo = max(out_c, base) - out_c;
             const int count = min(out_c + parts[n].n, base + 8) - out_c - lo;
             const int place = out_c + lo - base;
@@ -450,4 +527,5 @@ void main()
             }
         }
     }
+#endif
 }

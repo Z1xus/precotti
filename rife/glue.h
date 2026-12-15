@@ -133,6 +133,8 @@ public:
         args.channels = shape.channels;
         void* list[] = { &args };
         const Dim3 block = { 32, 4, 1 }, grid = { (unsigned)(args.out.w + 31) / 32, (unsigned)(args.out.h + 3) / 4, 1 };
+        if (paired && (shape.channels == 3 || (args.out.ps > 1 && args.time)))
+            return cuda_launch(kernels.pair_warp, grid, block, list, 0, stream);
         return cuda_launch(shape.simple ? kernels.simple : kernels.compose, grid, block, list, shape.count * sizeof(Part), stream);
     }
 
@@ -150,6 +152,7 @@ private:
     std::vector<char> spec;
     Shape shape = { };
     std::vector<Part> parts;
+    bool paired = false;
     Part* device = nullptr;
     int fitted[2] = { 0, 0 };
     PluginField field = { };
@@ -161,6 +164,7 @@ private:
         field = PluginField("spec", spec.data(), PluginFieldType::kINT8, (int32_t)spec.size());
         parts.resize(shape.count);
         memcpy(parts.data(), spec.data() + sizeof(shape), shape.count * sizeof(Part));
+        paired = paired_warp(parts.data(), shape.count, shape.channels, shape.inputs);
         if (cuda_malloc((void**)&device, shape.count * sizeof(Part)) == 0 && !fit(shape.width, shape.height)) {
             cuda_free(device);
             device = nullptr;

@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <string>
 #include <vector>
 
 #include "command.h"
@@ -53,7 +54,7 @@ public:
     ~Graph()
     {
         clear();
-        for (const auto& [channels, shader] : shaders)
+        for (const auto& [key, shader] : shaders)
             delete shader;
     }
 
@@ -61,9 +62,6 @@ public:
     {
         gpu = device;
         opt = options;
-        std::string text(compose_comp_data, sizeof(compose_comp_data));
-        if (ncnn::compile_spirv_module(text.data(), (int)text.size(), opt, spirv))
-            throw std::runtime_error("rife could not load its model on the gpu");
         model = read_model(folder);
         plan = plan_of(model);
     }
@@ -156,8 +154,13 @@ public:
             step.inputs.push_back(input.id);
         step.parts = parts;
         step.count = (int)parts.size();
-        const bool simple = parts.size() == 1 && parts[0].kind == LIN && parts[0].n <= 8 && parts[0].terms > 0;
-        step.shader = shader(simple ? parts[0].n : 0);
+        const bool linear = inputs.size() <= 2 && std::all_of(parts.begin(), parts.end(), [](const Part& p) { return p.kind == LIN; });
+        if (linear && step.count == 1 && parts[0].n <= 8 && parts[0].terms > 0)
+            step.shader = shader("SIMPLE", parts[0].n);
+        else if (current == &pair && paired_warp(parts.data(), step.count, channels, (int)inputs.size()))
+            step.shader = shader("PAIRED", channels);
+        else
+            step.shader = shader(linear ? "LINEAR" : "GENERAL", 0);
         step.w = w;
         step.h = h;
         step.channels = channels;
@@ -167,9 +170,7 @@ public:
 private:
     const ncnn::VulkanDevice* gpu = nullptr;
     ncnn::Option opt;
-    std::vector<uint32_t> spirv;
-    // the shader of the steps for any step, and for each number of channels of a step that sums its sources
-    std::map<int, ncnn::Pipeline*> shaders;
+    std::map<std::pair<std::string, int>, ncnn::Pipeline*> shaders;
     ncnn::VkAllocator* weights = nullptr;
     Model model;
     Plan plan;
@@ -177,17 +178,18 @@ private:
     Program* current = nullptr;
     int width = 0, height = 0;
 
-    // 0 channels for a step of any parts, else one part that sums its sources
-    ncnn::Pipeline* shader(int channels)
+    ncnn::Pipeline* shader(const std::string& mode, int channels)
     {
-        ncnn::Pipeline*& made = shaders[channels];
+        ncnn::Pipeline*& made = shaders[{ mode, channels }];
         if (!made) {
-            ncnn::vk_specialization_type simple, count;
-            simple.i = channels > 0;
-            count.i = channels;
+            std::string text = "#version 450\n#define " + mode + " 1\n#define NCH " + std::to_string(channels) + "\n";
+            text.append(compose_comp_data, sizeof(compose_comp_data));
+            std::vector<uint32_t> spirv;
+            if (ncnn::compile_spirv_module(text.data(), (int)text.size(), opt, spirv))
+                throw std::runtime_error("rife could not load its model on the gpu");
             made = new ncnn::Pipeline(gpu);
             made->set_optimal_local_size_xyz(32, 4, 1);
-            if (made->create(spirv.data(), spirv.size() * 4, { simple, count }))
+            if (made->create(spirv.data(), spirv.size() * 4, { }))
                 throw std::runtime_error("rife could not load its model on the gpu");
         }
         return made;

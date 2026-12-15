@@ -201,6 +201,11 @@ __device__ float sigmoid(float v)
     return 1.f / (1.f + __nvvm_ex2_approx_f(-v * 1.4426950408889634f));
 }
 
+__device__ float rounded(float v)
+{
+    return to_float(to_half(v));
+}
+
 __device__ unsigned bits(float a, float b)
 {
     return (unsigned)to_half(a) | ((unsigned)to_half(b) << 16);
@@ -266,12 +271,11 @@ extern "C" __global__ __attribute__((launch_bounds(128, 8))) void compose(Compos
                     mask[i] = 0.f;
                 add(bound(p, part.s[4].input), part.s[4], 1.f, x, y, 0, 1, mask);
                 // vulkan stores each step of the blend in fp16
-                const auto h = [](float v) { return to_float(to_half(v)); };
-                const float m = mask[0], rest = h(1.f - m);
+                const float m = mask[0], rest = rounded(1.f - m);
 #pragma unroll
                 for (int i = 0; i < 8; i++) {
                     if (i < count)
-                        tile[at + i][slot] = h(h(acc[i]) * m) + h(h(other[i]) * rest);
+                        tile[at + i][slot] = rounded(rounded(acc[i]) * m) + rounded(rounded(other[i]) * rest);
                 }
             }
         }
@@ -287,6 +291,56 @@ extern "C" __global__ __attribute__((launch_bounds(128, 8))) void compose(Compos
             *(v4*)(out + (y * p.out.w + x) * p.out.ps + base) = packed;
         }
     }
+}
+
+template <int C> __device__ void paired(const Compose& p, int x, int y)
+{
+    constexpr int n = C == 28 ? 7 : 3;
+    constexpr int mask = C == 28 ? 5 : 3;
+    const Part* parts = p.parts;
+    const Src& image = parts[0].s[0];
+    const int pixel = y * p.out.w + x;
+    float a[8] = { }, b[8] = { }, m[8] = { };
+    warp(p.in[0], image, p.in[1], parts[0].s[1], x, y, 0, n, a);
+    warp(p.in[2], image, p.in[1], C == 3 ? parts[0].s[3] : parts[1].s[1], x, y, 0, n, b);
+    const Src& s = C == 3 ? parts[0].s[4] : parts[mask].s[0];
+    add(p.in[3], s, s.k, x, y, 0, 1, m);
+    half* out = (half*)p.out.data;
+    if (C == 3) {
+        const float rest = rounded(1.f - m[0]);
+#pragma unroll
+        for (int i = 0; i < 3; i++)
+            out[i * p.out.cs + pixel] = to_half(rounded(rounded(a[i]) * m[0]) + rounded(rounded(b[i]) * rest));
+        return;
+    }
+
+    float flow[8] = { };
+    const Src& f = parts[C == 28 ? 7 : 4].s[0];
+    add(p.in[1], f, f.k, x, y, 0, 4, flow);
+    v4* dest = (v4*)(out + pixel * p.out.ps);
+    dest[0] = { bits(a[0], a[1]), bits(a[2], b[0]), bits(b[1], b[2]), C == 28 ? bits(a[3], a[4]) : bits(*p.time, m[0]) };
+    if (C == 28) {
+        float features[8] = { };
+        const Src& t = parts[6].s[0];
+        add(p.in[3], t, t.k, x, y, 0, 8, features);
+        dest[1] = { bits(a[5], a[6]), bits(b[3], b[4]), bits(b[5], b[6]), bits(*p.time, m[0]) };
+        dest[2]
+            = { bits(features[0], features[1]), bits(features[2], features[3]), bits(features[4], features[5]), bits(features[6], features[7]) };
+    }
+    dest[C == 28 ? 3 : 1] = { bits(flow[0], flow[1]), bits(flow[2], flow[3]), 0, 0 };
+}
+
+extern "C" __global__ void pair_warp(Compose p)
+{
+    const int x = thread_x(), y = thread_y();
+    if (x >= p.out.w || y >= p.out.h)
+        return;
+    if (p.channels == 3)
+        paired<3>(p, x, y);
+    else if (p.channels == 12)
+        paired<12>(p, x, y);
+    else
+        paired<28>(p, x, y);
 }
 
 template <int N>

@@ -7,7 +7,6 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <iterator>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -104,6 +103,7 @@ struct Dim3 {
 int (*cuda_launch)(const void*, Dim3, Dim3, void**, size_t, cudaStream_t);
 
 struct Kernels {
+    void* pair_warp = nullptr;
     void* compose = nullptr;
     void* simple = nullptr;
     void* yuv_in = nullptr;
@@ -244,8 +244,11 @@ bool load_libraries()
         // the first call makes the context
         void* library = nullptr;
         loaded = cuda_ok(cuda_free(nullptr)) && cuda_ok(cuda_library_load(&library, kernels_ptx, nullptr, nullptr, 0, nullptr, nullptr, 0))
-            && cuda_ok(cuda_library_kernel(&kernels.compose, library, "compose")) && cuda_ok(cuda_library_kernel(&kernels.simple, library, "simple"))
-            && cuda_ok(cuda_library_kernel(&kernels.yuv_in, library, "yuv_in")) && cuda_ok(cuda_library_kernel(&kernels.yuv_out, library, "yuv_out"));
+            && cuda_ok(cuda_library_kernel(&kernels.compose, library, "compose"))
+            && cuda_ok(cuda_library_kernel(&kernels.simple, library, "simple"))
+            && cuda_ok(cuda_library_kernel(&kernels.pair_warp, library, "pair_warp"))
+            && cuda_ok(cuda_library_kernel(&kernels.yuv_in, library, "yuv_in"))
+            && cuda_ok(cuda_library_kernel(&kernels.yuv_out, library, "yuv_out"));
     }
     return loaded;
 }
@@ -287,8 +290,14 @@ using Edit = std::function<bool(INetworkDefinition&, IOptimizationProfile&)>;
 
 std::vector<char> read(const std::filesystem::path& file)
 {
-    std::ifstream stream(file, std::ios::binary);
-    return { std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>() };
+    std::ifstream stream(file, std::ios::binary | std::ios::ate);
+    const std::streamoff size = stream.tellg();
+    if (size <= 0)
+        return { };
+    std::vector<char> data((size_t)size);
+    if (!stream.seekg(0).read(data.data(), size))
+        return { };
+    return data;
 }
 
 // a file appears complete or not at all, also when two processes write it
@@ -362,22 +371,29 @@ std::vector<char> build(const std::filesystem::path& name, const std::filesystem
 }
 
 // the engine from its file, or built and kept in it
-ICudaEngine* load_engine(IRuntime* runtime, const std::filesystem::path& name, const std::filesystem::path& learned, const Edit& edit,
-    const std::function<bool(ICudaEngine&)>& fits, Monitor& monitor)
+ICudaEngine* load_engine(IRuntime* runtime, const std::filesystem::path& name, const std::filesystem::path& legacy, const Edit& edit,
+    const std::function<bool(ICudaEngine&, bool&)>& fits, Monitor& monitor)
 {
     // two builds at once need twice the gpu memory, and one that waits can load the engine of the other
     static std::mutex building;
     const std::lock_guard<std::mutex> guard(building);
     std::vector<char> plan = read(name);
+    if (plan.empty())
+        plan = read(legacy);
     ICudaEngine* engine = plan.empty() ? nullptr : runtime->deserializeCudaEngine(plan.data(), plan.size());
-    if (engine && !fits(*engine)) {
+    bool tuned = false;
+    if (engine && !fits(*engine, tuned)) {
         delete engine;
         engine = nullptr;
     }
-    if (!engine) {
-        plan = build(name, learned, edit, monitor);
-        if (!plan.empty())
-            engine = runtime->deserializeCudaEngine(plan.data(), plan.size());
+    if (!engine || !tuned) {
+        plan = build(name, name.parent_path().parent_path() / "timing.cache", edit, monitor);
+        if (!plan.empty()) {
+            if (ICudaEngine* made = runtime->deserializeCudaEngine(plan.data(), plan.size())) {
+                delete engine;
+                engine = made;
+            }
+        }
     }
     // a stale engine that did not load is not a later failure
     if (engine)

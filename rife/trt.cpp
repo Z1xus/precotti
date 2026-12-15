@@ -253,15 +253,20 @@ struct Rife {
 
     ICudaEngine* engine(const std::string& kind, const char* input, const Edit& edit, float base, float span)
     {
-        const std::filesystem::path name = folder / (engines + kind + ".engine");
+        const auto hd = [](int64_t w, int64_t h) { return w * h >= 1280 * 720; };
+        const bool large = hd(wide, high);
+        const auto legacy = folder / (engines + kind + ".engine");
+        const auto name = folder / (engines + (large ? "hd-" : "sd-") + kind + ".engine");
         monitor.base = base;
         monitor.span = span;
-        const auto fits = [&](ICudaEngine& found) {
+        const auto fits = [&](ICudaEngine& found, bool& tuned) {
+            const Dims opt = found.getProfileShape(input, 0, OptProfileSelector::kOPT);
+            tuned = hd(opt.d[3], opt.d[2]) == large;
             const Dims low = found.getProfileShape(input, 0, OptProfileSelector::kMIN),
                        top = found.getProfileShape(input, 0, OptProfileSelector::kMAX);
             return low.d[2] <= high && low.d[3] <= wide && top.d[2] >= high && top.d[3] >= wide;
         };
-        return load_engine(runtime, name, name.parent_path().parent_path() / "timing.cache", edit, fits, monitor);
+        return load_engine(runtime, name, legacy, edit, fits, monitor);
     }
 
     template <class F>
