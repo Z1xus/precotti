@@ -1,5 +1,3 @@
-// rgb planes to yuv 4:2:0 bytes, four bytes per invocation
-
 #version 450
 
 #if NCNN_fp16_storage
@@ -29,6 +27,7 @@ layout (push_constant) uniform parameter
     float k_b;
     float u_b;
     float v_r;
+    int depth;
 } p;
 
 vec3 rgb(int x, int y)
@@ -39,23 +38,30 @@ vec3 rgb(int x, int y)
 
 uint pack(vec4 values)
 {
+    if (p.depth > 8)
+    {
+        const uvec2 words = uvec2(clamp(values.xy + 0.5, 0.0, float((1 << p.depth) - 1)));
+        return words.x | (words.y << 16);
+    }
     const uvec4 bytes = uvec4(clamp(values + 0.5, 0.0, 255.0));
     return bytes.x | (bytes.y << 8) | (bytes.z << 16) | (bytes.w << 24);
 }
 
 void main()
 {
-    const int gx = int(gl_GlobalInvocationID.x);
+    const int gx = int(gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x);
+    const int per = p.depth > 8 ? 2 : 4;
+    const float center = float(1 << (p.depth - 1));
     const vec3 k = vec3(p.k_r, p.k_g, p.k_b);
 
     if (p.chroma == 0)
     {
-        if (gx * 4 >= p.w * p.h)
+        if (gx * per >= p.w * p.h)
             return;
         vec4 values;
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < per; i++)
         {
-            const int index = min(gx * 4 + i, p.w * p.h - 1);
+            const int index = min(gx * per + i, p.w * p.h - 1);
             values[i] = dot(k, rgb(index % p.w, index / p.w)) * p.luma_range + p.luma;
         }
         top_blob_data[gx] = pack(values);
@@ -65,29 +71,38 @@ void main()
     const int cw = p.w >> p.subsampled;
     const int count = cw * (p.h >> p.subsampled);
     const int block = 1 << p.subsampled;
-    if (gx * 4 >= count)
+    if (gx * per >= count)
         return;
+    vec4 ys;
     vec4 us;
     vec4 vs;
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < per; i++)
     {
-        const int index = min(gx * 4 + i, count - 1);
+        const int index = min(gx * per + i, count - 1);
         const int x = index % cw * block;
         const int y = index / cw * block;
         vec2 sum = vec2(0.0);
         for (int dy = 0; dy < block; dy++)
         {
+            vec2 pair;
             for (int dx = 0; dx < block; dx++)
             {
                 const vec3 c = rgb(x + dx, y + dy);
                 const float luma = dot(k, c);
+                pair[dx] = luma * p.luma_range + p.luma;
                 sum += vec2((c.b - luma) * p.u_b, (c.r - luma) * p.v_r);
             }
+            if (block == 1)
+                ys[i] = pair.x;
+            else if (p.depth > 8)
+                top_blob_data[((y + dy) * p.w + x) >> 1] = pack(vec4(pair, 0.0, 0.0));
         }
         const float mean = 1.0 / float(block * block);
-        us[i] = sum.x * mean * p.chroma_range + 128.0;
-        vs[i] = sum.y * mean * p.chroma_range + 128.0;
+        us[i] = sum.x * mean * p.chroma_range + center;
+        vs[i] = sum.y * mean * p.chroma_range + center;
     }
-    top_blob_data[p.u / 4 + gx] = pack(us);
-    top_blob_data[p.v / 4 + gx] = pack(vs);
+    if (block == 1)
+        top_blob_data[gx] = pack(ys);
+    top_blob_data[p.u / per + gx] = pack(us);
+    top_blob_data[p.v / per + gx] = pack(vs);
 }

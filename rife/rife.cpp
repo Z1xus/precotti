@@ -17,6 +17,7 @@
 
 #include "command.h"
 #include "devices.h"
+#include "yuv.h"
 #include "gpu.h"
 #include "graph.h"
 #include "net.h"
@@ -34,12 +35,6 @@
 #endif
 
 namespace {
-
-struct Picture {
-    uint8_t* data[3];
-    ptrdiff_t stride[3];
-    int id;
-};
 
 template <class Base>
 struct Watched : Base {
@@ -148,7 +143,7 @@ struct Held {
     bool ready = false, failed = false;
 };
 
-struct Rife {
+struct Rife : YuvLayout {
     ncnn::VulkanDevice* gpu = nullptr;
     std::mutex* queue = nullptr;
     ncnn::Option opt;
@@ -166,11 +161,6 @@ struct Rife {
     ncnn::Pipeline* in = nullptr;
     ncnn::Pipeline* out = nullptr;
     int padding = 32;
-    int width = 0, height = 0;
-    int planes[3] = {}, frame = 0;
-    // 1 when the color planes are half the size of the picture
-    int half = 1;
-    float color[15] = {};
     // guards the frames and their allocator
     std::mutex cache;
     std::condition_variable settled;
@@ -281,7 +271,7 @@ struct Rife {
     {
         const std::lock_guard<std::mutex> hold(cache);
         if (spare.empty())
-            return std::vector<uint8_t>(frame);
+            return std::vector<uint8_t>(packed_size);
         std::vector<uint8_t> bytes = std::move(spare.back());
         spare.pop_back();
         return bytes;
@@ -354,16 +344,14 @@ struct Rife {
         return true;
     }
 
-    void prepare(int w, int h, bool bt601, bool full, bool yuv444)
+    void prepare(int w, int h, int matrix, bool full, bool yuv444, int bits)
     {
         trim();
         {
             const std::lock_guard<std::mutex> hold(cache);
             spare.clear();
         }
-        width = w;
-        height = h;
-        half = !yuv444;
+        layout(w, h, matrix, full, yuv444, bits);
         {
             // lowering uploads weights and tables
             const std::lock_guard<std::mutex> hold(*queue);
@@ -372,33 +360,6 @@ struct Rife {
                 gpu->get_pipeline_cache()->save_cache(pending_cache.c_str());
                 pending_cache.clear();
                 logged.clear();
-            }
-        }
-        // ncnn copies a mat in blocks of 16 bytes
-        const auto word = [](int bytes) { return (bytes + 15) / 16 * 16; };
-        const int area = (w >> half) * (h >> half);
-        planes[1] = word(w * h);
-        planes[2] = planes[1] + word(area);
-        frame = planes[2] + word(area);
-        const float kr = bt601 ? 0.299f : 0.2126f, kb = bt601 ? 0.114f : 0.0722f, kg = 1 - kr - kb;
-        const float luma = full ? 255 : 219, chroma = full ? 255 : 224;
-        const float rv = 2 * (1 - kr), bu = 2 * (1 - kb);
-        const float values[15] = { full ? 0.f : 16.f, 1 / luma, 1 / chroma, rv, bu * kb / kg, rv * kr / kg, bu, luma, chroma, kr, kg, kb, 1 / bu, 1 / rv };
-        std::copy(values, values + 15, color);
-    }
-
-    void pack(const Picture& picture, uint8_t* block, bool into)
-    {
-        for (int plane = 0; plane < 3; plane++) {
-            const int shift = plane > 0 ? half : 0;
-            const size_t line = (size_t)width >> shift;
-            for (int y = 0; y < height >> shift; y++) {
-                uint8_t* outside = picture.data[plane] + y * picture.stride[plane];
-                uint8_t* inside = block + planes[plane] + y * line;
-                if (into)
-                    memcpy(inside, outside, line);
-                else
-                    memcpy(outside, inside, line);
             }
         }
     }
@@ -532,10 +493,11 @@ struct Rife {
                     bytes[index] = take();
                     pack(*pictures[index], bytes[index].data(), true);
                     ncnn::VkMat uploaded;
-                    cmd.record_clone(ncnn::Mat(frame / 4, (void*)bytes[index].data(), (size_t)4u), uploaded, options);
+                    cmd.record_clone(ncnn::Mat(packed_size / 4, (void*)bytes[index].data(), (size_t)4u), uploaded, options);
                     if (uploaded.empty())
                         return fail(STARVED);
-                    std::vector<ncnn::vk_constant_type> constants(15);
+                    std::vector<ncnn::vk_constant_type> constants(16);
+                    constants[15].i = depth;
                     const int sizes[8] = { width, height, planes[1], planes[2], half, wide, high, (int)mats[index].cstep };
                     for (int i = 0; i < 8; i++)
                         constants[i].i = sizes[i];
@@ -568,11 +530,12 @@ struct Rife {
             }
 
             ncnn::VkMat packed;
-            packed.create(frame / 4, (size_t)4u, 1, &slot.blobs);
+            packed.create(packed_size / 4, (size_t)4u, 1, &slot.blobs);
             if (packed.empty())
                 return fail(STARVED);
-            for (int chroma = 0; chroma < 2; chroma++) {
-                std::vector<ncnn::vk_constant_type> constants(16);
+            for (int chroma = depth > 8 || !half; chroma < 2; chroma++) {
+                std::vector<ncnn::vk_constant_type> constants(17);
+                constants[16].i = depth;
                 const int sizes[8] = { width, height, (int)result.cstep, result.w, chroma, planes[1], planes[2], half };
                 for (int i = 0; i < 8; i++)
                     constants[i].i = sizes[i];
@@ -580,12 +543,15 @@ struct Rife {
                 for (int i = 0; i < 7; i++)
                     constants[9 + i].f = color[7 + i];
                 ncnn::VkMat dispatcher;
-                dispatcher.w = chroma ? ((width >> half) * (height >> half) + 3) / 4 : (width * height + 3) / 4;
-                dispatcher.h = 1;
+                const int count = chroma ? (width >> half) * (height >> half) : width * height;
+                const int per = depth > 8 ? 2 : 4;
+                const int words = (count + per - 1) / per;
+                dispatcher.w = std::min(words, 65536);
+                dispatcher.h = (words + 65535) / 65536;
                 dispatcher.c = 1;
                 cmd.record_pipeline(out, { result, packed }, constants, dispatcher);
             }
-            ncnn::Mat downloaded(frame / 4, (void*)bytes[2].data(), (size_t)4u);
+            ncnn::Mat downloaded(packed_size / 4, (void*)bytes[2].data(), (size_t)4u);
             cmd.record_clone(packed, downloaded, options);
             if (starved())
                 return fail(STARVED);
@@ -687,16 +653,23 @@ EXPORT void rife_shutdown()
 }
 
 // the model is lowered for the size of the picture
-EXPORT int rife_prepare(void* rife, int width, int height, int bt601, int full, int yuv444, void (*)(void*, float), void*)
+EXPORT int rife_prepare_depth(void* rife, int width, int height, int matrix, int full, int yuv444, int bits, void (*)(void*, float), void*)
 {
+    if (bits != 8 && bits != 10 && bits != 12 && bits != 16)
+        return 0;
     return ((Group*)rife)->prepare([&](Rife& engine) {
         return guard(
             [&] {
-                engine.prepare(width, height, bt601, full, yuv444);
+                engine.prepare(width, height, matrix, full, yuv444, bits);
                 return 2;
             },
             0);
     });
+}
+
+EXPORT int rife_prepare(void* rife, int width, int height, int bt601, int full, int yuv444, void (*report)(void*, float), void* user)
+{
+    return rife_prepare_depth(rife, width, height, bt601, full, yuv444, 8, report, user);
 }
 
 EXPORT int rife_process(void* rife, const Picture* first, const Picture* second, float time, const Picture* output)

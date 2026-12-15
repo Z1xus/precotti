@@ -46,7 +46,7 @@ constexpr int rgb_rows = 6;
 constexpr int feature_rows = 4;
 
 struct Yuv {
-    int w, h, u, v, sub, padw, padh, cstep;
+    int w, h, u, v, sub, padw, padh, cstep, depth;
     float luma, luma_scale, chroma_scale, r_v, g_u, g_v, b_u;
     float luma_range, chroma_range, k_r, k_g, k_b, u_b, v_r;
 };

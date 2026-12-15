@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "devices.h"
+#include "yuv.h"
 #include "glue.h"
 #include "network.h"
 
@@ -112,12 +113,6 @@ struct Network : Backend {
     }
 };
 
-struct Picture {
-    uint8_t* data[3];
-    ptrdiff_t stride[3];
-    int id;
-};
-
 const int MAX_SIDE = 4096;
 
 enum { MAKING, READY, BROKEN };
@@ -188,7 +183,7 @@ struct OnDevice {
     }
 };
 
-struct Rife {
+struct Rife : YuvLayout {
     int device = 0;
     std::string suffix;
     std::filesystem::path folder;
@@ -201,12 +196,9 @@ struct Rife {
     Plan plan;
     std::string engines;
     int padding = 32;
-    int width = 0, height = 0, wide = 0, high = 0;
-    size_t planes[3] = { }, bytes = 0, tensor = 0;
+    int wide = 0, high = 0;
+    size_t tensor = 0;
     int channels = 3;
-    // 1 when the color planes are half the size of the picture
-    int half = 1;
-    float color[15] = { };
     std::vector<std::unique_ptr<Slot>> slots;
     std::vector<Slot*> idle;
     std::mutex lock;
@@ -300,8 +292,8 @@ struct Rife {
         }
         // tensorrt wants tensors on 256 bytes
         const auto align = [](size_t size) { return (size + 255) / 256 * 256; };
-        const size_t device = align(bytes) + align(tensor) + 256;
-        const size_t host = 3 * align(bytes) + 256;
+        const size_t device = align(packed_size) + align(tensor) + 256;
+        const size_t host = 3 * align(packed_size) + 256;
         if (!cuda_ok(cuda_malloc(&slot.memory, memory)) || !cuda_ok(cuda_malloc((void**)&slot.device, device))
             || !cuda_ok(cuda_malloc_host((void**)&slot.host, host)))
             return false;
@@ -362,23 +354,16 @@ struct Rife {
     }
 
     // a rife that ran before keeps its engines, and its slots when the size is the same
-    bool prepare(int w, int h, bool bt601, bool full, bool yuv444)
+    bool prepare(int w, int h, int matrix, bool full, bool yuv444, int bits)
     {
         forget();
-        const float kr = bt601 ? 0.299f : 0.2126f, kb = bt601 ? 0.114f : 0.0722f, kg = 1 - kr - kb;
-        const float luma = full ? 255 : 219, chroma = full ? 255 : 224;
-        const float rv = 2 * (1 - kr), bu = 2 * (1 - kb);
-        const float numbers[15]
-            = { full ? 0.f : 16.f, 1 / luma, 1 / chroma, rv, bu * kb / kg, rv * kr / kg, bu, luma, chroma, kr, kg, kb, 1 / bu, 1 / rv, 0 };
-        std::copy(numbers, numbers + 15, color);
+        const bool same = w == width && h == height && half == !yuv444 && bits == depth;
+        layout(w, h, matrix, full, yuv444, bits);
         drop();
-        if (!slots.empty() && w == width && h == height && half == !yuv444)
+        if (!slots.empty() && same)
             return true;
         slots.clear();
         idle.clear();
-        width = w;
-        height = h;
-        half = !yuv444;
         // the newer models take the picture in larger steps of size
         const std::string name = folder.u8string();
         padding = name.find("rife-v4.25-lite") != std::string::npos                                        ? 128
@@ -386,12 +371,6 @@ struct Rife {
                                                                                                            : 32;
         wide = (w + padding - 1) / padding * padding;
         high = (h + padding - 1) / padding * padding;
-        // ncnn copies a mat in blocks of 16 bytes
-        const auto word = [](size_t count) { return (count + 15) / 16 * 16; };
-        const size_t area = (size_t)(w >> half) * (h >> half);
-        planes[1] = word((size_t)w * h);
-        planes[2] = planes[1] + word(area);
-        bytes = planes[2] + word(area);
         tensor = (size_t)3 * wide * high * 2;
 
         if (!loaded) {
@@ -476,25 +455,9 @@ struct Rife {
         ready.notify_one();
     }
 
-    void pack(const Picture& picture, uint8_t* block, bool in)
-    {
-        for (int plane = 0; plane < 3; plane++) {
-            const int shift = plane > 0 ? half : 0;
-            const size_t line = (size_t)width >> shift;
-            for (int y = 0; y < height >> shift; y++) {
-                uint8_t* outside = picture.data[plane] + y * picture.stride[plane];
-                uint8_t* inside = block + planes[plane] + y * line;
-                if (in)
-                    memcpy(inside, outside, line);
-                else
-                    memcpy(outside, inside, line);
-            }
-        }
-    }
-
     Yuv yuv() const
     {
-        return { width, height, (int)planes[1], (int)planes[2], half, wide, high, wide * high, color[0], color[1], color[2], color[3], color[4],
+        return { width, height, (int)planes[1], (int)planes[2], half, wide, high, wide * high, depth, color[0], color[1], color[2], color[3], color[4],
             color[5], color[6], color[7], color[8], color[9], color[10], color[11], color[12], color[13] };
     }
 
@@ -505,7 +468,7 @@ struct Rife {
         const uint8_t* source = slot.device;
         void* in[] = { &source, &frame.data, &args };
         const Dim3 block = { 16, 16, 1 }, grid = { (unsigned)(wide + 15) / 16, (unsigned)(high + 15) / 16, 1 };
-        if (cuda_memcpy(slot.device, host, bytes, TO_DEVICE, slot.stream) || cuda_launch(kernels.yuv_in, grid, block, in, 0, slot.stream))
+        if (cuda_memcpy(slot.device, host, packed_size, TO_DEVICE, slot.stream) || cuda_launch(kernels.yuv_in, grid, block, in, 0, slot.stream))
             return false;
         if (slot.frame) {
             if (!slot.frame->setTensorAddress("rgb", frame.data)
@@ -548,7 +511,7 @@ struct Rife {
         bool made = true;
         for (int index = 0; index < 2; index++) {
             if (fresh[index]) {
-                made = made && make(slot, *frames[index], *pictures[index], slot.host + index * align(bytes));
+                made = made && make(slot, *frames[index], *pictures[index], slot.host + index * align(packed_size));
                 publish(frames[index], made ? READY : BROKEN);
                 open[index].frame = nullptr;
             }
@@ -563,8 +526,8 @@ struct Rife {
             if (frames[index]->state == BROKEN || cuda_stream_wait_event(slot.stream, frames[index]->done, 0))
                 return false;
         }
-        const size_t result = align(bytes), moment = result + align(tensor);
-        float* stored = (float*)(slot.host + 3 * align(bytes));
+        const size_t result = align(packed_size), moment = result + align(tensor);
+        float* stored = (float*)(slot.host + 3 * align(packed_size));
         *stored = time;
         if (cuda_memcpy(slot.device + moment, stored, sizeof(float), TO_DEVICE, slot.stream)
             || !slot.pair->setTensorAddress("frame0", frames[0]->data) || !slot.pair->setTensorAddress("frame1", frames[1]->data)
@@ -576,9 +539,9 @@ struct Rife {
         void* sink = slot.device;
         void* out[] = { &rgb, &sink, &args };
         const unsigned w = (width + half) >> half, h = (height + half) >> half;
-        uint8_t* host = slot.host + 2 * align(bytes);
+        uint8_t* host = slot.host + 2 * align(packed_size);
         if (cuda_launch(kernels.yuv_out, { (w + 31) / 32, (h + 7) / 8, 1 }, { 32, 8, 1 }, out, 0, slot.stream)
-            || cuda_memcpy(host, slot.device, bytes, TO_HOST, slot.stream) || cuda_event_record(slot.done, slot.stream) || cuda_event_wait(slot.done))
+            || cuda_memcpy(host, slot.device, packed_size, TO_HOST, slot.stream) || cuda_event_record(slot.done, slot.stream) || cuda_event_wait(slot.done))
             return false;
         clean.done = true;
         pack(output, host, false);
@@ -639,8 +602,10 @@ EXPORT void* rife_create(const char* models)
         nullptr);
 }
 
-EXPORT int rife_prepare(void* rife, int width, int height, int bt601, int full, int yuv444, void (*report)(void*, float), void* user)
+EXPORT int rife_prepare_depth(void* rife, int width, int height, int matrix, int full, int yuv444, int bits, void (*report)(void*, float), void* user)
 {
+    if (bits != 8 && bits != 10 && bits != 12 && bits != 16)
+        return 0;
     auto& group = *(Devices<Rife>*)rife;
     int index = 0;
     return group.prepare([&](Rife& engine) {
@@ -653,7 +618,7 @@ EXPORT int rife_prepare(void* rife, int width, int height, int bt601, int full, 
                     return 0;
                 engine.monitor.report = report;
                 engine.monitor.user = user;
-                const bool ready = engine.prepare(width, height, bt601, full, yuv444);
+                const bool ready = engine.prepare(width, height, matrix, full, yuv444, bits);
                 engine.monitor.report = nullptr;
                 return ready ? (int)engine.slots.size() : 0;
             },
@@ -662,6 +627,11 @@ EXPORT int rife_prepare(void* rife, int width, int height, int bt601, int full, 
 }
 
 // thread safe
+EXPORT int rife_prepare(void* rife, int width, int height, int bt601, int full, int yuv444, void (*report)(void*, float), void* user)
+{
+    return rife_prepare_depth(rife, width, height, bt601, full, yuv444, 8, report, user);
+}
+
 EXPORT int rife_process(void* rife, const Picture* first, const Picture* second, float time, const Picture* output)
 {
     return ((Devices<Rife>*)rife)->process([&](Rife& engine) {

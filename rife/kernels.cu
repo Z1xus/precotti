@@ -738,13 +738,11 @@ extern "C" __global__ __attribute__((launch_bounds(128, 8))) void simple(Compose
 
 namespace {
 
-__device__ float byte_at(const byte* data, int i)
+template <class T> __device__ float chroma(const Yuv& p, const T* data, int plane, int x, int y)
 {
-    return (float)data[i];
-}
-
-__device__ float chroma(const Yuv& p, const byte* data, int plane, int x, int y)
-{
+    const float center = float(1 << (p.depth - 1));
+    if (!p.sub)
+        return (float(data[plane + y * p.w + x]) - center) * p.chroma_scale;
     const int cw = p.w >> p.sub, ch = p.h >> p.sub;
     const float step = p.sub ? 0.5f : 1.f;
     const float cx = clamp(((float)x + 0.5f) * step - 0.5f, 0.f, (float)(cw - 1));
@@ -752,20 +750,20 @@ __device__ float chroma(const Yuv& p, const byte* data, int plane, int x, int y)
     const int x0 = (int)cx, y0 = (int)cy;
     const int x1 = min(x0 + 1, cw - 1), y1 = min(y0 + 1, ch - 1);
     const float fx = cx - (float)x0, fy = cy - (float)y0;
-    const float top = mix(byte_at(data, plane + y0 * cw + x0), byte_at(data, plane + y0 * cw + x1), fx);
-    const float bottom = mix(byte_at(data, plane + y1 * cw + x0), byte_at(data, plane + y1 * cw + x1), fx);
-    return (mix(top, bottom, fy) - 128.f) * p.chroma_scale;
+    const float top = mix(float(data[plane + y0 * cw + x0]), float(data[plane + y0 * cw + x1]), fx);
+    const float bottom = mix(float(data[plane + y1 * cw + x0]), float(data[plane + y1 * cw + x1]), fx);
+    return (mix(top, bottom, fy) - center) * p.chroma_scale;
 }
 
 }
 
-extern "C" __global__ void yuv_in(const byte* data, half* out, Yuv p)
+template <class T> __device__ void unpack_yuv(const T* data, half* out, Yuv p)
 {
     const int gx = thread_x(), gy = thread_y();
     if (gx >= p.padw || gy >= p.padh)
         return;
     const int x = min(gx, p.w - 1), y = min(gy, p.h - 1);
-    const float luma = (byte_at(data, y * p.w + x) - p.luma) * p.luma_scale;
+    const float luma = (float(data[y * p.w + x]) - p.luma) * p.luma_scale;
     const float u = chroma(p, data, p.u, x, y), v = chroma(p, data, p.v, x, y);
     const int at = gy * p.padw + gx;
     out[at] = to_half(clamp(luma + p.r_v * v, 0.f, 1.f));
@@ -773,8 +771,17 @@ extern "C" __global__ void yuv_in(const byte* data, half* out, Yuv p)
     out[2 * p.cstep + at] = to_half(clamp(luma + p.b_u * u, 0.f, 1.f));
 }
 
-template <int B> __device__ void convert(const half* data, byte* out, const Yuv& p)
+extern "C" __global__ void yuv_in(const byte* data, half* out, Yuv p)
 {
+    if (p.depth == 8)
+        unpack_yuv(data, out, p);
+    else
+        unpack_yuv((const unsigned short*)data, out, p);
+}
+
+template <int B, class T> __device__ void convert(const half* data, T* out, const Yuv& p)
+{
+    const float peak = float((1 << p.depth) - 1), center = float(1 << (p.depth - 1));
     const int cx = thread_x(), cy = thread_y();
     const int x = B * cx, y = B * cy;
     if (x >= p.w || y >= p.h)
@@ -793,7 +800,7 @@ template <int B> __device__ void convert(const half* data, byte* out, const Yuv&
             const float b = clamp(to_float((half)(b2 >> (16 * dx))), 0.f, 1.f);
             const float luma = p.k_r * r + p.k_g * g + p.k_b * b;
             if (x + dx < p.w && y + dy < p.h)
-                out[(y + dy) * p.w + x + dx] = (byte)clamp(luma * p.luma_range + p.luma + 0.5f, 0.f, 255.f);
+                out[(y + dy) * p.w + x + dx] = (T)clamp(luma * p.luma_range + p.luma + 0.5f, 0.f, peak);
             u += (b - luma) * p.u_b;
             v += (r - luma) * p.v_r;
         }
@@ -802,14 +809,22 @@ template <int B> __device__ void convert(const half* data, byte* out, const Yuv&
         return;
     const int j = cy * (p.w / B) + cx;
     const float mean = 1.f / (B * B);
-    out[p.u + j] = (byte)clamp(__builtin_fmaf(u * mean, p.chroma_range, 128.f) + 0.5f, 0.f, 255.f);
-    out[p.v + j] = (byte)clamp(__builtin_fmaf(v * mean, p.chroma_range, 128.f) + 0.5f, 0.f, 255.f);
+    out[p.u + j] = (T)clamp(__builtin_fmaf(u * mean, p.chroma_range, center) + 0.5f, 0.f, peak);
+    out[p.v + j] = (T)clamp(__builtin_fmaf(v * mean, p.chroma_range, center) + 0.5f, 0.f, peak);
 }
 
-extern "C" __global__ void yuv_out(const half* data, byte* out, Yuv p)
+template <class T> __device__ void pack_yuv(const half* data, T* out, const Yuv& p)
 {
     if (p.sub)
         convert<2>(data, out, p);
     else
         convert<1>(data, out, p);
+}
+
+extern "C" __global__ void yuv_out(const half* data, byte* out, Yuv p)
+{
+    if (p.depth == 8)
+        pack_yuv(data, out, p);
+    else
+        pack_yuv(data, (unsigned short*)out, p);
 }
