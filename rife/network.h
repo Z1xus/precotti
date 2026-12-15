@@ -23,9 +23,8 @@ struct Leaf {
 
 struct Backend {
     virtual ~Backend() = default;
-    // a 3x3 convolution with a leaky activation when it is activated
     virtual Leaf convolution(const std::string& name, const Leaf& input, const std::vector<float>& weight, const std::vector<float>& bias,
-        int outputs, int stride, float slope, bool activated) = 0;
+        int outputs, int stride, float slope, bool activated, int kernel = 3) = 0;
     // one step that writes the parts into a new tensor
     virtual Leaf compose(const std::vector<Leaf>& inputs, const std::vector<Part>& parts, bool timed, int channels, int w, int h) = 0;
 };
@@ -539,12 +538,31 @@ struct Lowering {
         values[layer.tops[0]] = view_of(backend.convolution(layer.name, input, weight, bias, outputs, stride, slope, activation == 2), 0, outputs);
     }
 
+    int used_channels(int blob, int channels) const
+    {
+        if (blob == plan.output || blob == plan.cached[0] || blob == plan.cached[1])
+            return channels;
+        int end = 0;
+        for (int reader : model.readers[blob]) {
+            const Layer& layer = model.layers[reader];
+            if (layer.is("Split") || layer.is("Interp")) {
+                for (int top : layer.tops)
+                    end = std::max(end, used_channels(top, channels));
+            } else if (layer.is("Crop") && layer.array(9)[0] >= 0 && layer.array(10)[0] >= 0) {
+                end = std::max(end, cropped(layer, channels).second);
+            } else {
+                return channels;
+            }
+        }
+        return end ? end : channels;
+    }
+
     void deconvolve(int index)
     {
         const Layer& layer = model.layers[index];
         if (!unfoldable(layer))
             throw std::runtime_error("the model has a deconvolution that is not supported");
-        const int outputs = layer.integer(0, 0);
+        int outputs = layer.integer(0, 0);
         const Leaf input = input_of(values[layer.bottoms[0]]);
         const int inputs = input.c;
         if ((int)layer.weight.size() != outputs * inputs * 16)
@@ -553,6 +571,8 @@ struct Lowering {
         const int reader = model.readers[top].size() == 1 ? model.readers[top][0] : -1;
         const bool joined = reader >= 0 && model.layers[reader].is("PixelShuffle") && model.layers[reader].integer(0, 0) == 2
             && model.layers[reader].integer(1, 0) == 0 && outputs % 4 == 0;
+        if (joined)
+            outputs = 4 * used_channels(model.layers[reader].tops[0], outputs / 4);
         const int shift = joined ? 2 : 1;
         const auto spot = [&](int p, int py, int px) {
             if (!joined)
@@ -560,25 +580,24 @@ struct Lowering {
             const int c = p / 4, dy = p % 4 / 2, dx = p % 2;
             return c * 16 + (py * 2 + dy) * 4 + px * 2 + dx;
         };
-        std::vector<float> weight((size_t)outputs * 4 * inputs * 9, 0.f), bias(outputs * 4, 0.f);
+        std::vector<float> weight((size_t)outputs * 4 * inputs * 4), bias(outputs * 4, 0.f);
         for (int p = 0; p < outputs; p++) {
             for (int py = 0; py < 2; py++) {
                 for (int px = 0; px < 2; px++) {
                     const int o = spot(p, py, px);
                     bias[o] = layer.bias.empty() ? 0.f : layer.bias[p];
                     for (int q = 0; q < inputs; q++) {
-                        for (int ty = 0; ty < 3; ty++) {
-                            for (int tx = 0; tx < 3; tx++) {
-                                const int ky = py + 3 - 2 * ty, kx = px + 3 - 2 * tx;
-                                if (ky >= 0 && ky < 4 && kx >= 0 && kx < 4)
-                                    weight[(((size_t)o * inputs + q) * 3 + ty) * 3 + tx] = layer.weight[((size_t)p * inputs + q) * 16 + ky * 4 + kx];
+                        for (int ty = 0; ty < 2; ty++) {
+                            for (int tx = 0; tx < 2; tx++) {
+                                const int ky = 3 - py - 2 * ty, kx = 3 - px - 2 * tx;
+                                weight[(((size_t)o * inputs + q) * 2 + ty) * 2 + tx] = layer.weight[((size_t)p * inputs + q) * 16 + ky * 4 + kx];
                             }
                         }
                     }
                 }
             }
         }
-        const Leaf leaf = backend.convolution(layer.name, input, weight, bias, outputs * 4, 1, 0, false);
+        const Leaf leaf = backend.convolution(layer.name, input, weight, bias, outputs * 4, 1, 0, false, 2);
         const int channels = outputs * 4 >> (2 * shift);
         if (joined) {
             folded[reader] = 1;

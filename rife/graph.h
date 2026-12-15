@@ -134,10 +134,10 @@ public:
     }
 
     Leaf convolution(const std::string&, const Leaf& input, const std::vector<float>& weight, const std::vector<float>& bias, int outputs, int stride,
-        float slope, bool activated) override
+        float slope, bool activated, int kernel) override
     {
         Step step;
-        step.layer = make_convolution(weight, bias, outputs, stride, slope, activated);
+        step.layer = make_convolution(weight, bias, outputs, stride, slope, activated, kernel);
         layers.push_back(step.layer);
         step.inputs = { input.id };
         const int h = stride == 2 ? (input.h - 1) / 2 + 1 : input.h, w = stride == 2 ? (input.w - 1) / 2 + 1 : input.w;
@@ -238,13 +238,13 @@ private:
     }
 
     ncnn::Layer* make_convolution(
-        const std::vector<float>& weight, const std::vector<float>& bias, int outputs, int stride, float slope, bool activated)
+        const std::vector<float>& weight, const std::vector<float>& bias, int outputs, int stride, float slope, bool activated, int kernel)
     {
         ncnn::Layer* made = ncnn::create_layer_vulkan("Convolution");
         made->vkdev = gpu;
         ncnn::ParamDict pd;
         pd.set(0, outputs);
-        pd.set(1, 3);
+        pd.set(1, kernel);
         pd.set(3, stride);
         pd.set(4, 1);
         pd.set(5, 1);

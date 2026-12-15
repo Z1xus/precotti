@@ -12,6 +12,8 @@ struct Shape {
     int inputs, timed, channels, height, width, count;
     int simple;
     int ref_height, ref_width;
+    int outputs;
+    float slope;
 };
 
 class Glue : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
@@ -59,7 +61,7 @@ public:
     }
     const char* getPluginVersion() const noexcept override
     {
-        return "1";
+        return "2";
     }
     const char* getPluginNamespace() const noexcept override
     {
@@ -80,15 +82,22 @@ public:
     int32_t getOutputShapes(
         const DimsExprs* inputs, int32_t, const DimsExprs*, int32_t, DimsExprs* outputs, int32_t, IExprBuilder& builder) noexcept override
     {
+        bool shifted = false;
+        for (const Part& part : parts) {
+            for (const Src& src : part.s)
+                shifted |= src.input == 0 && src.shift != 0;
+        }
         const auto scaled = [&](const IDimensionExpr* from, int size, int reference) {
+            if (shifted)
+                from = builder.operation(DimensionOperation::kSUB, *from, *builder.constant(1));
             return builder.operation(DimensionOperation::kFLOOR_DIV, *builder.operation(DimensionOperation::kPROD, *from, *builder.constant(size)),
                 *builder.constant(reference));
         };
         outputs[0].nbDims = 4;
         outputs[0].d[0] = builder.constant(1);
-        outputs[0].d[1] = builder.constant(shape.channels);
-        outputs[0].d[2] = scaled(inputs[0].d[2], shape.height, shape.ref_height);
-        outputs[0].d[3] = scaled(inputs[0].d[3], shape.width, shape.ref_width);
+        outputs[0].d[1] = builder.constant(shape.outputs ? shape.outputs : shape.channels);
+        outputs[0].d[2] = scaled(inputs[0].d[2], shape.outputs ? shape.height / 2 : shape.height, shape.ref_height);
+        outputs[0].d[3] = scaled(inputs[0].d[3], shape.outputs ? shape.width / 2 : shape.width, shape.ref_width);
         return 0;
     }
 
@@ -97,6 +106,8 @@ public:
         const PluginTensorDesc& desc = inOut[pos].desc;
         if (shape.timed && pos == shape.inputs)
             return desc.type == DataType::kFLOAT && desc.format == TensorFormat::kLINEAR;
+        if (shape.outputs && pos != 3)
+            return desc.type == DataType::kHALF && desc.format == (pos == shape.inputs + 2 ? TensorFormat::kHWC8 : TensorFormat::kLINEAR);
         return desc.type == DataType::kHALF && (desc.format == TensorFormat::kLINEAR || (desc.format == TensorFormat::kHWC8 && desc.dims.d[1] >= 8));
     }
 
@@ -107,7 +118,8 @@ public:
 
     int32_t onShapeChange(const PluginTensorDesc*, int32_t, const PluginTensorDesc* out, int32_t) noexcept override
     {
-        return fit((int)out[0].dims.d[3], (int)out[0].dims.d[2]) ? 0 : 1;
+        const int scale = shape.outputs ? 2 : 1;
+        return fit((int)out[0].dims.d[3] * scale, (int)out[0].dims.d[2] * scale) ? 0 : 1;
     }
 
     static Bind bind(const PluginTensorDesc& desc, const void* data)
@@ -131,6 +143,12 @@ public:
         args.parts = device;
         args.count = shape.count;
         args.channels = shape.channels;
+        if (shape.outputs) {
+            const void* kernel = inputs[shape.inputs + 1];
+            void* params[] = { &args, &kernel, &shape.slope };
+            return cuda_launch(
+                kernels.join_conv, { (unsigned)(args.out.w + 15) / 16, (unsigned)(args.out.h + 7) / 8, 1 }, { 32, 8, 1 }, params, 0, stream);
+        }
         void* list[] = { &args };
         const Dim3 block = { 32, 4, 1 }, grid = { (unsigned)(args.out.w + 31) / 32, (unsigned)(args.out.h + 3) / 4, 1 };
         if (paired && (shape.channels == 3 || (args.out.ps > 1 && args.time)))
@@ -201,11 +219,11 @@ private:
     }
 };
 
-std::vector<char> glue_spec(
-    int inputs, bool timed, int channels, int height, int width, int ref_height, int ref_width, const std::vector<Part>& parts)
+std::vector<char> glue_spec(int inputs, bool timed, int channels, int height, int width, int ref_height, int ref_width,
+    const std::vector<Part>& parts, int outputs = 0, float slope = 0)
 {
     const bool simple = parts.size() == 1 && parts[0].kind == LIN && parts[0].n <= 8 && parts[0].terms > 0 && !parts[0].sigmoid;
-    const Shape shape = { inputs, timed, channels, height, width, (int)parts.size(), simple, ref_height, ref_width };
+    const Shape shape = { inputs, timed, channels, height, width, (int)parts.size(), simple, ref_height, ref_width, outputs, slope };
     std::vector<char> spec(sizeof(shape) + parts.size() * sizeof(Part));
     memcpy(spec.data(), &shape, sizeof(shape));
     memcpy(spec.data() + sizeof(shape), parts.data(), parts.size() * sizeof(Part));
@@ -228,6 +246,11 @@ struct GlueCreator : IPluginCreatorV3One {
             memcpy(&shape, data, sizeof(shape));
             const bool sized = shape.inputs > 0 && shape.inputs <= MAX_INPUTS && shape.channels > 0 && shape.width > 0 && shape.height > 0
                 && shape.ref_width > 0 && shape.ref_height > 0;
+            if (shape.outputs
+                && (!shape.timed || shape.inputs != 4
+                    || !((shape.channels == 12 && shape.outputs == 32 && shape.count == 5)
+                        || (shape.channels == 28 && shape.outputs == 16 && shape.count == 8))))
+                return nullptr;
             if (!sized || shape.count < 1 || length != sizeof(shape) + shape.count * sizeof(Part))
                 return nullptr;
             return new Glue(std::vector<char>(data, data + length));
@@ -246,7 +269,7 @@ struct GlueCreator : IPluginCreatorV3One {
     }
     const char* getPluginVersion() const noexcept override
     {
-        return "1";
+        return "2";
     }
     const char* getPluginNamespace() const noexcept override
     {

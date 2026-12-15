@@ -144,11 +144,18 @@ Tap pick(int x, float scale, int size)
             acc[i] += weight * float(BUF[AT(M, q + i * sh * sh, pixel)]); \
     }
 
+int location(Src s, int x, int y)
+{
+    const int offset = s.shuffle / 2;
+    const int pitch = (s.w[0] >> s.shift) + int(s.shift != 0);
+    return ((y + offset) >> s.shift) * pitch + ((x + offset) >> s.shift);
+}
+
 void gather(Src s, int x, int y, float weight, int lo, int count, inout float acc[8])
 {
     const int sh = s.shuffle;
     const int q = (s.c0 * sh + (y & (sh - 1))) * sh + (x & (sh - 1)) + lo * sh * sh;
-    const int pixel = (y >> s.shift) * (s.w[0] >> s.shift) + (x >> s.shift);
+    const int pixel = location(s, x, y);
 #ifndef PAIRED
     INPUTS(GATHER)
 #else
@@ -225,7 +232,7 @@ void warp(Src t, Src f, int x, int y, int lo, int count, inout float acc[8])
         const int px = (j & 1) != 0 ? tx.b : tx.a;
         const int py = (j & 2) != 0 ? ty.b : ty.a;
         const int fq = (f.c0 * fsh + (py & (fsh - 1))) * fsh + (px & (fsh - 1));
-        const int fpixel = (py >> f.shift) * (f.w[0] >> f.shift) + (px >> f.shift);
+        const int fpixel = location(f, px, py);
         vec2 flow;
         {
             const Src s = f;
@@ -252,7 +259,7 @@ void warp(Src t, Src f, int x, int y, int lo, int count, inout float acc[8])
             const int cx = (k & 1) != 0 ? right : left;
             const int cy = (k & 2) != 0 ? bottom : top;
             q[k] = (t.c0 * sh + (cy & (sh - 1))) * sh + (cx & (sh - 1)) + lo * sh * sh;
-            pixel[k] = (cy >> t.shift) * (w >> t.shift) + (cx >> t.shift);
+            pixel[k] = location(t, cx, cy);
         }
         const Src s = t;
         // nested like vulkan: a flow far outside the image gives weights far outside 0 to 1
@@ -301,7 +308,7 @@ void sum_of(Src s, int px[4], int py[4], float weight[4], inout float acc[8])
     for (int j = 0; j < 4; j++)
     {
         q[j] = (s.c0 * sh + (py[j] & (sh - 1))) * sh + (px[j] & (sh - 1));
-        pixel[j] = (py[j] >> s.shift) * (s.w[0] >> s.shift) + (px[j] >> s.shift);
+        pixel[j] = location(s, px[j], py[j]);
     }
     float v[4][8];
     for (int j = 0; j < 4; j++)

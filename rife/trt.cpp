@@ -17,6 +17,9 @@ struct Network : Backend {
     std::deque<std::vector<uint16_t>> keep;
     std::vector<std::unique_ptr<Glue>> plugins;
     ITensor* time = nullptr;
+    int warped = -1;
+    std::vector<ITensor*> sources;
+    std::vector<Part> warp;
 
     explicit Network(INetworkDefinition& net)
         : net(net)
@@ -46,9 +49,25 @@ struct Network : Backend {
     }
 
     Leaf convolution(const std::string& name, const Leaf& input, const std::vector<float>& weight, const std::vector<float>& bias, int outputs,
-        int stride, float slope, bool activated) override
+        int stride, float slope, bool activated, int kernel) override
     {
-        IConvolutionLayer* conv = check(net.addConvolutionNd(*tensors[input.id], outputs, DimsHW(3, 3), half(weight), half(bias)));
+        if (input.id == warped && kernel == 3 && stride == 2 && activated && outputs == (input.c == 28 ? 16 : 32)) {
+            warped = -1;
+            const int groups = (input.c + 7) / 8;
+            std::vector<float> packed(9 * groups * outputs * 8, 0.f);
+            for (int k = 0; k < 9; k++)
+                for (int q = 0; q < input.c; q++)
+                    for (int o = 0; o < outputs; o++)
+                        packed[((k * groups + q / 8) * outputs + o) * 8 + q % 8] = weight[(o * input.c + q) * 9 + k];
+            packed.insert(packed.end(), bias.begin(), bias.end());
+            auto* weights = check(net.addConstant(Dims4(1, (int)packed.size(), 1, 1), half(packed)));
+            sources.push_back(weights->getOutput(0));
+            plugins.push_back(std::make_unique<Glue>(glue_spec(4, true, input.c, input.h, input.w, input.h, input.w, warp, outputs, slope)));
+            IPluginV3Layer* layer = check(net.addPluginV3(sources.data(), (int)sources.size(), nullptr, 0, *plugins.back()));
+            layer->setName(name.c_str());
+            return wrap(layer->getOutput(0), outputs, input.h / 2, input.w / 2);
+        }
+        IConvolutionLayer* conv = check(net.addConvolutionNd(*tensors[input.id], outputs, DimsHW(kernel, kernel), half(weight), half(bias)));
         conv->setPaddingNd(DimsHW(1, 1));
         conv->setStrideNd(DimsHW(stride, stride));
         conv->setName(name.c_str());
@@ -60,6 +79,26 @@ struct Network : Backend {
         return wrap(activation->getOutput(0), outputs, h, w);
     }
 
+    static bool fuse(const std::vector<Leaf>& inputs, const std::vector<Part>& parts, int channels, int w, int h)
+    {
+        if (channels == 3 || !paired_warp(parts.data(), (int)parts.size(), channels, (int)inputs.size()) || w % 2 || h % 2)
+            return false;
+        const bool features = channels == 28;
+        for (int i = 0; i < 3; i++) {
+            if (inputs[i].w != w || inputs[i].h != h || inputs[i].c != (i == 1 ? 4 : features ? 7 : 3))
+                return false;
+        }
+        const Src& flow = parts.back().s[0];
+        if (flow.stages || flow.shift || flow.c0 || flow.k != 1)
+            return false;
+        const Src& mask = parts[features ? 5 : 3].s[0];
+        if (!features)
+            return !mask.stages && !mask.shift && !mask.c0 && mask.k == 1 && inputs[3].c == 1 && inputs[3].w == w && inputs[3].h == h;
+        const Src& extra = parts[6].s[0];
+        return mask.stages == 1 && extra.stages == 1 && mask.shift == 2 && extra.shift == 2 && mask.c0 == 4 && extra.c0 == 5 && mask.k == 1
+            && extra.k == 1 && mask.w[0] == extra.w[0] && mask.h[0] == extra.h[0] && mask.w[1] == extra.w[1] && mask.h[1] == extra.h[1];
+    }
+
     Leaf compose(const std::vector<Leaf>& inputs, const std::vector<Part>& parts, bool timed, int channels, int w, int h) override
     {
         std::vector<ITensor*> all;
@@ -69,6 +108,11 @@ struct Network : Backend {
             if (!time)
                 throw std::runtime_error("the model reads the time in the frame step");
             all.push_back(time);
+        }
+        if (timed && fuse(inputs, parts, channels, w, h)) {
+            warped = (int)tensors.size();
+            sources = all;
+            warp = parts;
         }
         plugins.push_back(std::make_unique<Glue>(glue_spec((int)inputs.size(), timed, channels, h, w, inputs[0].h, inputs[0].w, parts)));
         IPluginV3Layer* layer = check(net.addPluginV3(all.data(), (int)all.size(), nullptr, 0, *plugins.back()));
@@ -255,18 +299,15 @@ struct Rife {
     {
         const auto hd = [](int64_t w, int64_t h) { return w * h >= 1280 * 720; };
         const bool large = hd(wide, high);
-        const auto legacy = folder / (engines + kind + ".engine");
-        const auto name = folder / (engines + (large ? "hd-" : "sd-") + kind + ".engine");
+        const auto name = folder / (engines + "dense-" + (large ? "hd-" : "sd-") + kind + ".engine");
         monitor.base = base;
         monitor.span = span;
-        const auto fits = [&](ICudaEngine& found, bool& tuned) {
-            const Dims opt = found.getProfileShape(input, 0, OptProfileSelector::kOPT);
-            tuned = hd(opt.d[3], opt.d[2]) == large;
+        const auto fits = [&](ICudaEngine& found) {
             const Dims low = found.getProfileShape(input, 0, OptProfileSelector::kMIN),
                        top = found.getProfileShape(input, 0, OptProfileSelector::kMAX);
             return low.d[2] <= high && low.d[3] <= wide && top.d[2] >= high && top.d[3] >= wide;
         };
-        return load_engine(runtime, name, legacy, edit, fits, monitor);
+        return load_engine(runtime, name, edit, fits, monitor);
     }
 
     template <class F>
