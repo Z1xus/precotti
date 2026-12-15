@@ -185,7 +185,7 @@ struct OnDevice {
 
 struct Rife : YuvLayout {
     int device = 0;
-    std::string suffix;
+    std::string suffix = "-trt" + std::to_string(NV_TENSORRT_VERSION);
     std::filesystem::path folder;
     Monitor monitor;
     IRuntime* runtime = nullptr;
@@ -578,6 +578,11 @@ auto guard(F body, decltype(body()) error) -> decltype(body())
     return error;
 }
 
+EXPORT int rife_tensorrt_major()
+{
+    return NV_TENSORRT_MAJOR;
+}
+
 EXPORT void* rife_create(const char* models)
 {
     return guard(
@@ -594,7 +599,7 @@ EXPORT void* rife_create(const char* models)
                 engine->folder = std::filesystem::u8path(models);
                 engine->device = i;
                 if (i)
-                    engine->suffix = "-gpu" + std::to_string(i);
+                    engine->suffix += "-gpu" + std::to_string(i);
                 group->add(std::move(engine));
             }
             return group.release();

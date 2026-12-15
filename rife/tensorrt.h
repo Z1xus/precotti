@@ -125,8 +125,6 @@ const unsigned NON_BLOCKING = 1, BLOCKING_SYNC = 1, DISABLE_TIMING = 2;
 #if _WIN32
 const char* const CUDA = "cudart64_12.dll";
 const char* const INFER = "nvinfer_" NAME(NV_TENSORRT_MAJOR) ".dll";
-// tensorrt loads its builder resource by name when it makes an engine, so it must be loaded already
-const char* const RESOURCE = "nvinfer_builder_resource_" NAME(NV_TENSORRT_MAJOR) ".dll";
 
 // the folder of this library
 std::filesystem::path here()
@@ -229,8 +227,11 @@ bool load_libraries()
     void* cuda = load(folder, CUDA);
     void* infer = cuda ? load(folder, INFER) : nullptr;
 #if _WIN32
-    if (infer && !load(folder, RESOURCE))
-        return false;
+    for (const char* arch : { "ptx", "sm75", "sm80", "sm86", "sm89", "sm90", "sm100", "sm120" }) {
+        const std::string file = std::string("nvinfer_builder_resource_") + arch + "_" NAME(NV_TENSORRT_MAJOR) ".dll";
+        if (infer && !load(folder, file.c_str()))
+            return false;
+    }
 #endif
     if (!infer || !bind(library_version, infer, "getInferLibVersion"))
         return false;
@@ -343,7 +344,7 @@ std::vector<char> build(const std::filesystem::path& name, const std::filesystem
         fail("tensorrt could not start");
         return plan;
     }
-    INetworkDefinition* network = builder->createNetworkV2(1U << (int)NetworkDefinitionCreationFlag::kSTRONGLY_TYPED);
+    INetworkDefinition* network = builder->createNetworkV2(0);
     IBuilderConfig* config = builder->createBuilderConfig();
     IOptimizationProfile* profile = builder->createOptimizationProfile();
     if (!network || !config || !profile) {

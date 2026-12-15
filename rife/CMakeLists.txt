@@ -27,7 +27,7 @@ set(NCNN_PIXEL_DRAWING OFF CACHE BOOL "")
 
 FetchContent_Declare(ncnn
     GIT_REPOSITORY https://github.com/Tencent/ncnn.git
-    GIT_TAG e54f7b1f88434e1d844ea0551b880a1cfb079ce1
+    GIT_TAG 7e36d25cb153092ba87a60530455c7376fedf452
     GIT_SUBMODULES glslang
     PATCH_COMMAND ${CMAKE_COMMAND} -Dfile=src/platform.h.in -P ${CMAKE_CURRENT_SOURCE_DIR}/log.cmake)
 FetchContent_MakeAvailable(ncnn)
@@ -61,8 +61,8 @@ target_link_libraries(interpolini_rife PRIVATE ncnn)
 # rife on tensorrt: only the headers are needed to build it, the app downloads the libraries
 if(NOT APPLE)
     FetchContent_Declare(tensorrt
-        URL https://github.com/NVIDIA/TensorRT/archive/refs/tags/v10.9.0.tar.gz
-        URL_HASH SHA256=bbeefc189a3387ac55fdce56545d9462f019c98406a0151c58f915349b3af249
+        URL https://github.com/NVIDIA/TensorRT/archive/refs/tags/v11.5.tar.gz
+        URL_HASH SHA256=820dade15a2b8ca4a8085b5cb37f4960ec1655a60a98cd20ee711e77701d49de
         SOURCE_SUBDIR none)
     FetchContent_MakeAvailable(tensorrt)
 

@@ -4,21 +4,26 @@ set -euo pipefail
 
 target="${1:?target is required}"
 output="${2:-dist}"
-ffmpeg_version=8.1.3
-ffmpeg_source=7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
-ffmpeg_nightly=nightly-20261028-deadbad45175
-x264_commit=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
+ffmpeg_version=9.1
+ffmpeg_source=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+ffmpeg_release=autobuild-2026-11-30-12-45
+ffmpeg_build=ffmpeg-n$ffmpeg_version-7-gb19b76de55
+x264_commit=c24e06c2e184345ceb33eb20a15d1024d9fd3497
 moltenvk_version=v1.4.2
 moltenvk_package=f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e
 
 case "$target" in
   x86_64-unknown-linux-gnu)
     prefix=lib suffix=.so
-    hash=4322c0316661be91945884d46170591ede91a760d48b9a41e8afca69844b0850
+    folder="$ffmpeg_build-linux64-gpl-shared-$ffmpeg_version"
+    archive="$folder.tar.xz"
+    hash=85073619134aceab23f39b27e60fc7fed27a59e15b40ad12555b172bf4b595a5
     ;;
   x86_64-pc-windows-msvc)
     prefix='' suffix=.dll
-    hash=36d797ab74ad0933f763f22e6045a300544070dc33516be0e72b7a8f0cbd4b21
+    folder="$ffmpeg_build-win64-gpl-shared-$ffmpeg_version"
+    archive="$folder.zip"
+    hash=65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4
     ;;
   aarch64-apple-darwin | x86_64-apple-darwin)
     prefix=lib suffix=.dylib
@@ -45,7 +50,6 @@ unpack() {
   fi
   case "$1" in
     *.zip) unzip -q "$work/download" -d "$work" ;;
-    *.tar.gz) tar -xzf - -C "$work" < "$work/download" ;;
     *) tar -xf "$work/download" -C "$work" ;;
   esac
   rm "$work/download"
@@ -56,7 +60,7 @@ export TZ=UTC
 export LC_ALL=C
 jobs="$(getconf _NPROCESSORS_ONLN)"
 
-cmake -S rife -B "$work/rife" -G Ninja
+cmake -S rife -B "$work/rife" -G Ninja -U FETCHCONTENT_FULLY_DISCONNECTED
 cmake --build "$work/rife"
 cp -r "$work/rife/models/rife-v4.6" "$output/bin/rife/"
 cp "$work/rife/${prefix}interpolini_rife$suffix" "$output/bin/"
@@ -67,8 +71,8 @@ if [[ "$target" != *-apple-darwin ]]; then
   cp "$work/rife/${prefix}interpolini_rife_trt$suffix" "$output/bin/"
   cp "$work/rife/_deps/tensorrt-src/LICENSE" "$output/licenses/tensorrt-headers.txt"
 
-  unpack "https://github.com/Z1xus/precotti/releases/download/$ffmpeg_nightly/$target.tar.gz" "$hash"
-  mv "$work/ffmpeg" "$output/ffmpeg"
+  unpack "https://github.com/BtbN/FFmpeg-Builds/releases/download/$ffmpeg_release/$archive" "$hash"
+  mv "$work/$folder" "$output/ffmpeg"
 else
   # apple killed vulkan so we bring our own
   unpack "https://github.com/KhronosGroup/MoltenVK/releases/download/$moltenvk_version/MoltenVK-macos.tar" "$moltenvk_package"
