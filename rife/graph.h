@@ -18,6 +18,7 @@
 #include "network.h"
 
 #include "compose.comp.hex.h"
+#include "conv.comp.hex.h"
 
 namespace {
 
@@ -34,6 +35,7 @@ public:
         int64_t macs = 0;
         std::vector<Part> parts;
         ncnn::VkMat table;
+        float slope = 0;
         int count = 0, w = 0, h = 0, channels = 0;
         ncnn::Pipeline* shader = nullptr;
         // the channel of the output where the step writes
@@ -64,6 +66,18 @@ public:
         opt = options;
         model = read_model(folder);
         plan = plan_of(model);
+        const auto& info = gpu->info;
+        if (opt.use_cooperative_matrix && opt.use_fp16_storage && opt.use_fp16_arithmetic && info.support_VK_KHR_cooperative_matrix()
+            && info.queryCooperativeMatrixFeatures().cooperativeMatrix && info.subgroup_size() == 32 && info.max_shared_memory_size() >= 16384) {
+            for (const auto& m : info.queryCooperativeMatrixSubProperties()) {
+                if (m.MSize == 16 && m.NSize == 16 && m.KSize == 16 && m.scope == VK_SCOPE_SUBGROUP_KHR && m.AType == VK_COMPONENT_TYPE_FLOAT16_KHR
+                    && m.BType == m.AType && m.CType == m.AType && m.ResultType == m.AType && !m.saturatingAccumulation) {
+                    if (ncnn::compile_spirv_module(conv_comp_data, sizeof(conv_comp_data), opt, matrix))
+                        matrix.clear();
+                    break;
+                }
+            }
+        }
     }
 
     // the channels of the picture of a frame, and of its features after them
@@ -82,7 +96,7 @@ public:
         if (plan.cached[0] >= 0) {
             current = &frame;
             const Leaf features = Lowering(*this, model, plan).frame(leaf(3, wide, high));
-            if (frame.steps.empty() || frame.steps.back().layer || frame.steps.back().output != features.id || features.c != plan.features)
+            if (frame.steps.empty() || frame.steps.back().macs || frame.steps.back().output != features.id || features.c != plan.features)
                 throw std::runtime_error("the model has no frame features");
             frame.steps.back().base = 3;
             seal(frame, features.id, 1);
@@ -111,12 +125,15 @@ public:
             if (step.layer) {
                 if (step.layer->forward(mats[step.inputs[0]], out, cmd, options))
                     return 1;
-                work += step.macs;
             } else {
                 if (out.empty())
                     out = tensor(step.w, step.h, step.channels, options);
-                record(step, mats, time, cmd);
+                if (step.macs)
+                    convolve(step, mats[step.inputs[0]], out, cmd);
+                else
+                    record(step, mats, time, cmd);
             }
+            work += step.macs;
             for (int id : step.dead)
                 mats[id].release();
         }
@@ -133,14 +150,25 @@ public:
         return mat;
     }
 
-    Leaf convolution(const std::string&, const Leaf& input, const std::vector<float>& weight, const std::vector<float>& bias, int outputs, int stride,
-        float slope, bool activated, int kernel) override
+    Leaf convolution(const std::string&, const Leaf& input, const std::vector<float>& weight, const std::vector<float>& bias, int outputs,
+        int stride, float slope, bool activated, int kernel) override
     {
         Step step;
-        step.layer = make_convolution(weight, bias, outputs, stride, slope, activated, kernel);
-        layers.push_back(step.layer);
         step.inputs = { input.id };
         const int h = stride == 2 ? (input.h - 1) / 2 + 1 : input.h, w = stride == 2 ? (input.w - 1) / 2 + 1 : input.w;
+        if (kernel == 3 && activated && input.c % 4 == 0 && input.c >= 8 && input.c <= 96 && outputs % 16 == 0 && outputs <= 96 && w >= 64
+            && !matrix.empty())
+            step.shader = matrix_pipeline(stride, input.c, outputs);
+        if (step.shader) {
+            step.w = w;
+            step.h = h;
+            step.channels = outputs;
+            step.slope = slope;
+            upload_kernel(step, input.c, weight, bias);
+        } else {
+            step.layer = make_convolution(weight, bias, outputs, stride, slope, activated, kernel);
+            layers.push_back(step.layer);
+        }
         step.macs = (int64_t)w * h * (int64_t)weight.size();
         return emit(step, outputs, w, h);
     }
@@ -170,6 +198,7 @@ public:
 private:
     const ncnn::VulkanDevice* gpu = nullptr;
     ncnn::Option opt;
+    std::vector<uint32_t> matrix;
     std::map<std::pair<std::string, int>, ncnn::Pipeline*> shaders;
     ncnn::VkAllocator* weights = nullptr;
     Model model;
@@ -237,6 +266,65 @@ private:
         }
     }
 
+    ncnn::Pipeline* matrix_pipeline(int stride, int inputs, int outputs)
+    {
+        auto [it, fresh] = shaders.try_emplace({ (stride == 2 ? "down" : "conv") + std::to_string(inputs), outputs }, nullptr);
+        auto& pipeline = it->second;
+        if (fresh) {
+            std::vector<ncnn::vk_specialization_type> specs(3);
+            specs[0].i = outputs;
+            specs[1].i = stride;
+            specs[2].i = inputs / 4;
+            pipeline = new ncnn::Pipeline(gpu);
+            pipeline->set_subgroup_size(32);
+            pipeline->set_local_size_xyz(32, 1, 1);
+            if (pipeline->create(matrix.data(), matrix.size() * sizeof(uint32_t), specs)) {
+                delete pipeline;
+                pipeline = nullptr;
+            }
+        }
+        return pipeline;
+    }
+
+    void upload_kernel(Step& step, int inputs, const std::vector<float>& weight, const std::vector<float>& bias)
+    {
+        const int outputs = step.channels;
+        ncnn::Mat packed(outputs * (1 + (inputs * 9 + 15) / 16 * 16));
+        if (packed.empty())
+            throw Lost();
+        packed.fill(0.f);
+        std::copy(bias.begin(), bias.end(), (float*)packed.data);
+        for (int k = 0; k < inputs * 9; k++) {
+            const int c = k / 36 * 4 + k % 4, tap = k / 4 % 9;
+            for (int o = 0; o < outputs; o++)
+                packed[(k + 1) * outputs + o] = weight[(o * inputs + c) * 9 + tap];
+        }
+        ncnn::VkWeightStagingAllocator staging(gpu);
+        ncnn::Option options = opt;
+        options.blob_vkallocator = weights;
+        options.staging_vkallocator = &staging;
+        ncnn::VkTransfer cmd(gpu);
+        cmd.record_upload(packed, step.table, options);
+        if (cmd.submit_and_wait() || step.table.empty())
+            throw Lost();
+    }
+
+    static void convolve(const Step& step, const ncnn::VkMat& in, const ncnn::VkMat& out, ncnn::VkCompute& cmd)
+    {
+        std::vector<ncnn::vk_constant_type> constants(6);
+        constants[0].i = in.w;
+        constants[1].i = in.h;
+        constants[2].i = (int)in.cstep;
+        constants[3].i = out.w;
+        constants[4].i = (int)out.cstep;
+        constants[5].f = step.slope;
+        ncnn::VkMat grid;
+        grid.w = (out.w + 63) / 64 * 32;
+        grid.h = out.h;
+        grid.c = 1;
+        cmd.record_pipeline(step.shader, { in, out, step.table }, constants, grid);
+    }
+
     ncnn::Layer* make_convolution(
         const std::vector<float>& weight, const std::vector<float>& bias, int outputs, int stride, float slope, bool activated, int kernel)
     {
@@ -281,7 +369,7 @@ private:
         ncnn::VkCompute cmd(gpu);
         for (Program* program : { &frame, &pair }) {
             for (Step& step : program->steps) {
-                if (step.layer)
+                if (step.macs)
                     continue;
                 // ncnn copies a mat in blocks of 16 bytes
                 ncnn::Mat words((int)(step.parts.size() * sizeof(Part) / 4));

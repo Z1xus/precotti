@@ -321,7 +321,7 @@ struct Rife {
                 heap = index;
             }
         }
-        const auto path = std::filesystem::u8path(folder) / "vulkan.cache";
+        const auto path = std::filesystem::u8path(folder) / "vulkan-2.cache";
         if (!gpu->info.bug_corrupted_online_pipeline_cache() && gpu->get_pipeline_cache()->load_cache(path.c_str()) != 0)
             pending_cache = path;
         logged.clear();

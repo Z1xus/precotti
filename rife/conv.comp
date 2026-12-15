@@ -1,0 +1,112 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+
+layout(binding = 0) readonly buffer InputBuf
+{
+    uvec2 src[];
+};
+layout(binding = 1) writeonly buffer OutputBuf
+{
+    uvec2 dst[];
+};
+layout(binding = 2) readonly buffer Weights
+{
+    uvec2 weights[];
+};
+layout(push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int cs;
+    int ow;
+    int os;
+    float slope;
+} p;
+layout(constant_id = 0) const int OC = 16;
+layout(constant_id = 1) const int STRIDE = 1;
+layout(constant_id = 2) const int PACKS = 4;
+#define TILE 64
+#define MM (TILE / 16)
+#define NN (OC / 16)
+#define ACC coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ROW gl_CooperativeMatrixLayoutRowMajor
+shared uvec2 cells[TILE * 6];
+shared uvec2 outbuf[TILE * (OC / 4 + 2)];
+
+void main()
+{
+    const int lane = int(gl_SubgroupInvocationID);
+    const int x = int(gl_WorkGroupID.x) * TILE, y = int(gl_WorkGroupID.y);
+    ACC sum[MM][NN];
+    [[unroll]]
+    for (int j = 0; j < NN; j++)
+    {
+        ACC bias;
+        coopMatLoad(bias, weights, j * 4, 0, ROW);
+        [[unroll]]
+        for (int i = 0; i < MM; i++)
+            sum[i][j] = bias;
+    }
+    for (int k = 0; k < PACKS * 9; k += 4)
+    {
+        [[unroll]]
+        for (int f = 0; f < 4; f++)
+        {
+            uint t = uint(k + f);
+            uint c = t / 9u;
+            int yy = y * STRIDE + int(t % 9u / 3u) - 1;
+            [[unroll]]
+            for (int g = 0; g < TILE / 32; g++)
+            {
+                int i = g * 32 + lane;
+                int xx = (x + i) * STRIDE + int(t % 3u) - 1;
+                cells[i * 6 + f]
+                    = c < uint(PACKS) && uint(yy) < uint(p.h) && uint(xx) < uint(p.w) ? src[c * p.cs + yy * p.w + xx] : uvec2(0);
+            }
+        }
+        subgroupBarrier();
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[MM];
+        [[unroll]]
+        for (int i = 0; i < MM; i++)
+            coopMatLoad(a[i], cells, i * 16 * 6, 6, ROW);
+        [[unroll]]
+        for (int j = 0; j < NN; j++)
+        {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(b, weights, OC / 4 + k * OC + j * 4, OC / 4, ROW);
+            [[unroll]]
+            for (int i = 0; i < MM; i++)
+                sum[i][j] = coopMatMulAdd(a[i], b, sum[i][j]);
+        }
+        subgroupBarrier();
+    }
+    [[unroll]]
+    for (int i = 0; i < MM; i++)
+    {
+        [[unroll]]
+        for (int j = 0; j < NN; j++)
+            coopMatStore(sum[i][j], outbuf, i * 16 * (OC / 4 + 2) + j * 4, OC / 4 + 2, ROW);
+    }
+    subgroupBarrier();
+    [[unroll]]
+    for (int a = 0; a < TILE / 32; a++)
+    {
+        int i = a * 32 + lane;
+        if (x + i < p.ow)
+        {
+            [[unroll]]
+            for (int j = 0; j < OC / 4; j++)
+            {
+                uvec2 bits = outbuf[i * (OC / 4 + 2) + j];
+                f16vec4 v = f16vec4(unpackHalf2x16(bits.x), unpackHalf2x16(bits.y));
+                v = mix(v, v * float16_t(p.slope), lessThan(v, f16vec4(0.0)));
+                dst[j * p.os + y * p.ow + x + i] = uvec2(packHalf2x16(vec2(v.xy)), packHalf2x16(vec2(v.zw)));
+            }
+        }
+    }
+}

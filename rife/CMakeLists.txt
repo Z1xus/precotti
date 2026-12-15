@@ -44,7 +44,7 @@ foreach(file flownet.param flownet.bin)
     endif()
 endforeach()
 
-foreach(name yuv_in yuv_out compose)
+foreach(name yuv_in yuv_out compose conv)
     set(header ${CMAKE_CURRENT_BINARY_DIR}/${name}.comp.hex.h)
     add_custom_command(
         OUTPUT ${header}
