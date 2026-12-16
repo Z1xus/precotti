@@ -594,14 +594,10 @@ EXPORT void* rife_create(const char* models)
             if (!cuda_ok(cuda_device_count(&count)) || count < 1)
                 return nullptr;
             auto group = std::make_unique<Devices<Rife>>();
-            for (int i = 0; i < count; i++) {
-                auto engine = std::make_unique<Rife>();
-                engine->folder = std::filesystem::u8path(models);
-                engine->device = i;
-                if (i)
-                    engine->suffix += "-gpu" + std::to_string(i);
-                group->add(std::move(engine));
-            }
+            auto engine = std::make_unique<Rife>();
+            engine->folder = std::filesystem::u8path(models);
+            engine->device = 0;
+            group->add(std::move(engine));
             return group.release();
         },
         nullptr);
@@ -639,7 +635,7 @@ EXPORT int rife_prepare(void* rife, int width, int height, int bt601, int full, 
 
 EXPORT int rife_process(void* rife, const Picture* first, const Picture* second, float time, const Picture* output)
 {
-    return ((Devices<Rife>*)rife)->process([&](Rife& engine) {
+    return ((Devices<Rife>*)rife)->process(first->id, [&](Rife& engine) {
         return guard(
             [&] {
                 OnDevice active(engine.device);

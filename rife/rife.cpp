@@ -81,12 +81,23 @@ enum { DONE, FAILED, STARVED };
 // windows resets a gpu after 2 s on one submit, 4 GMAC take 0.5 s at 8 GMAC/s
 constexpr int64_t SUBMIT_MACS = 4LL << 30;
 
-thread_local std::string failure;
+thread_local char failure[512];
 // the nvidia driver loses the gpu when frames run on several queues, also from two rifes
 std::mutex lock;
 std::map<int, std::mutex> queues;
 // the last ncnn log line tells why a call failed
-thread_local std::string logged;
+thread_local char logged[512];
+
+void set_text(char (&dst)[512], const char* text) noexcept
+{
+    if (!text) {
+        dst[0] = '\0';
+        return;
+    }
+    const size_t n = std::min(std::strlen(text), sizeof(dst) - 1);
+    std::memcpy(dst, text, n);
+    dst[n] = '\0';
+}
 
 // nvenc and the motion search use cuda device 0
 bool cuda_uuid(uint8_t (&uuid)[16])
@@ -105,13 +116,19 @@ bool cuda_uuid(uint8_t (&uuid)[16])
     return init && get && ask && init(0) == 0 && get(&device, 0) == 0 && ask(uuid, device) == 0;
 }
 
-int pick()
+std::vector<int> ranked()
 {
     uint8_t wanted[16];
     const bool known = cuda_uuid(wanted);
-    int best = -1;
-    uint64_t score = 0;
-    for (int index = 0; index < ncnn::get_gpu_count(); index++) {
+    const int count = ncnn::get_gpu_count();
+    struct Candidate {
+        int index;
+        bool cuda;
+        uint64_t score;
+    };
+    std::vector<Candidate> list;
+    list.reserve(count);
+    for (int index = 0; index < count; index++) {
         const ncnn::GpuInfo& info = ncnn::get_gpu_info(index);
         VkPhysicalDeviceIDProperties id = {};
         id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
@@ -119,8 +136,7 @@ int pick()
         properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR;
         properties.pNext = &id;
         ncnn::vkGetPhysicalDeviceProperties2KHR(info.physicalDevice(), &properties);
-        if (known && memcmp(id.deviceUUID, wanted, sizeof(wanted)) == 0)
-            return index;
+        const bool cuda = known && memcmp(id.deviceUUID, wanted, sizeof(wanted)) == 0;
         const VkPhysicalDeviceMemoryProperties& memory = info.physicalDeviceMemoryProperties();
         uint64_t largest = 0;
         for (uint32_t heap = 0; heap < memory.memoryHeapCount; heap++) {
@@ -128,12 +144,18 @@ int pick()
                 largest = std::max<uint64_t>(largest, memory.memoryHeaps[heap].size);
         }
         const uint64_t kind = info.type() == 0 ? 2 : info.type() == 1 ? 1 : 0;
-        if (best < 0 || (kind << 60 | largest) > score) {
-            best = index;
-            score = kind << 60 | largest;
-        }
+        list.push_back({ index, cuda, (kind << 60) | (largest & ((uint64_t(1) << 60) - 1)) });
     }
-    return best;
+    std::stable_sort(list.begin(), list.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.cuda != b.cuda)
+            return a.cuda;
+        return a.score > b.score;
+    });
+    std::vector<int> order;
+    order.reserve(list.size());
+    for (const auto& candidate : list)
+        order.push_back(candidate.index);
+    return order;
 }
 
 struct Held {
@@ -325,7 +347,7 @@ struct Rife : YuvLayout {
         const auto path = std::filesystem::u8path(folder) / (first ? "vulkan-3.cache" : "vulkan-3-" + std::to_string(index) + ".cache");
         if (!gpu->info.bug_corrupted_online_pipeline_cache() && gpu->get_pipeline_cache()->load_cache(path.c_str()) != 0)
             pending_cache = path;
-        logged.clear();
+        logged[0] = '\0';
         // the newer models take the picture in larger steps of size
         padding = folder.find("rife-v4.25-lite") != std::string::npos ? 128
             : folder.find("rife-v4.25") != std::string::npos || folder.find("rife-v4.26") != std::string::npos ? 64
@@ -338,7 +360,7 @@ struct Rife : YuvLayout {
         try {
             graph.load(std::filesystem::u8path(folder), gpu, opt);
         } catch (const std::runtime_error& error) {
-            failure = error.what();
+            set_text(failure, error.what());
             return false;
         }
         return true;
@@ -359,28 +381,28 @@ struct Rife : YuvLayout {
             if (!pending_cache.empty()) {
                 gpu->get_pipeline_cache()->save_cache(pending_cache.c_str());
                 pending_cache.clear();
-                logged.clear();
+                logged[0] = '\0';
             }
         }
     }
 
     int process(const Picture& first, const Picture& second, float time, const Picture& output)
     {
-        failure.clear();
-        logged.clear();
+        failure[0] = '\0';
+        logged[0] = '\0';
         if (dead) {
-            failure = "the gpu stopped responding";
+            set_text(failure, "the gpu stopped responding");
             return 1;
         }
         int code = run(first, second, time, output, false);
         if (code == STARVED)
             code = run(first, second, time, output, true);
         if (dead)
-            failure = "the gpu stopped responding";
+            set_text(failure, "the gpu stopped responding");
         else if (code == STARVED)
-            failure = "not enough gpu memory";
+            set_text(failure, "not enough gpu memory");
         else if (code == FAILED)
-            failure = "rife could not render the frame";
+            set_text(failure, "rife could not render the frame");
         return code != DONE;
     }
 
@@ -572,7 +594,10 @@ struct Rife : YuvLayout {
     }
 };
 
-using Group = Devices<Rife>;
+struct Group : Devices<Rife> {
+    std::string models;
+    std::vector<int> fallback;
+};
 std::set<Group*> alive;
 
 // ncnn destroys the gpu at exit, and the nvidia driver corrupted its heap when pipelines were still alive then
@@ -588,24 +613,26 @@ void release()
 
 extern "C" void rife_log(const char* format, ...)
 {
-    char line[512];
     va_list arguments;
     va_start(arguments, format);
-    vsnprintf(line, sizeof line, format, arguments);
+    vsnprintf(logged, sizeof logged, format, arguments);
     va_end(arguments);
-    logged = line;
 }
 
 // an exception must not leave the library, the app gets the error
 template <class F>
-auto guard(F body, decltype(body()) error) -> decltype(body())
+auto guard(F body, decltype(body()) error) noexcept -> decltype(body())
 {
     try {
         return body();
     } catch (const std::bad_alloc&) {
-        failure = "not enough memory";
+        set_text(failure, "not enough memory");
+    } catch (const Lost&) {
+        set_text(failure, "vulkan gpu lost or out of memory");
     } catch (const std::exception& e) {
-        failure = e.what();
+        set_text(failure, e.what());
+    } catch (...) {
+        set_text(failure, "rife gpu operation failed");
     }
     return error;
 }
@@ -613,30 +640,30 @@ auto guard(F body, decltype(body()) error) -> decltype(body())
 EXPORT void* rife_create(const char* models)
 {
     return guard([&]() -> void* {
-        failure.clear();
+        failure[0] = '\0';
         ncnn::create_gpu_instance();
         if (ncnn::get_gpu_count() == 0) {
-            failure = "rife needs a vulkan gpu";
+            set_text(failure, "rife needs a vulkan gpu");
             return nullptr;
         }
-        logged.clear();
+        logged[0] = '\0';
         // exit handlers run in reverse, so this one runs before the one of ncnn
         static const int registered = atexit(release);
         (void)registered;
         auto group = std::make_unique<Group>();
-        const int first = pick();
-        const int count = ncnn::get_gpu_count();
-        for (int i = 0; i < count; i++) {
-            const int index = (first + i) % count;
-            if (i && ncnn::get_gpu_info(index).type() == 3)
-                continue;
+        group->models = models ? models : "";
+        auto candidates = ranked();
+        for (size_t i = 0; i < candidates.size(); i++) {
             auto rife = std::make_unique<Rife>();
-            if (guard([&] { return rife->load(models, index, !i); }, false))
+            if (guard([&] { return rife->load(models, candidates[i], true); }, false)) {
                 group->add(std::move(rife));
+                group->fallback.assign(candidates.begin() + (ptrdiff_t)i + 1, candidates.end());
+                break;
+            }
         }
         if (!group->count()) {
-            if (failure.empty())
-                failure = "rife could not load its model on the gpu";
+            if (failure[0] == '\0')
+                set_text(failure, "rife could not load its model on the gpu");
             return nullptr;
         }
         const std::lock_guard<std::mutex> hold(lock);
@@ -655,16 +682,36 @@ EXPORT void rife_shutdown()
 // the model is lowered for the size of the picture
 EXPORT int rife_prepare_depth(void* rife, int width, int height, int matrix, int full, int yuv444, int bits, void (*)(void*, float), void*)
 {
-    if (bits != 8 && bits != 10 && bits != 12 && bits != 16)
-        return 0;
-    return ((Group*)rife)->prepare([&](Rife& engine) {
-        return guard(
-            [&] {
-                engine.prepare(width, height, matrix, full, yuv444, bits);
-                return 2;
-            },
-            0);
-    });
+    return guard(
+        [&] {
+            if (bits != 8 && bits != 10 && bits != 12 && bits != 16)
+                return 0;
+            auto& group = *(Group*)rife;
+            auto init = [&](Rife& engine) {
+                return guard(
+                    [&] {
+                        engine.prepare(width, height, matrix, full, yuv444, bits);
+                        return 2;
+                    },
+                    0);
+            };
+            if (group.prepare(init) == 0)
+                return 0;
+            while (!group.fallback.empty()) {
+                const int index = group.fallback.front();
+                group.fallback.erase(group.fallback.begin());
+                group.clear();
+                auto engine = std::make_unique<Rife>();
+                if (!guard([&] { return engine->load(group.models.c_str(), index, true); }, false))
+                    continue;
+                group.add(std::move(engine));
+                if (group.prepare(init) == 0)
+                    return 0;
+            }
+            group.clear();
+            return 1;
+        },
+        1);
 }
 
 EXPORT int rife_prepare(void* rife, int width, int height, int bt601, int full, int yuv444, void (*report)(void*, float), void* user)
@@ -674,7 +721,7 @@ EXPORT int rife_prepare(void* rife, int width, int height, int bt601, int full, 
 
 EXPORT int rife_process(void* rife, const Picture* first, const Picture* second, float time, const Picture* output)
 {
-    return ((Group*)rife)->process([&](Rife& engine) { return guard([&] { return engine.process(*first, *second, time, *output); }, 1); });
+    return ((Group*)rife)->process(first->id, [&](Rife& engine) { return guard([&] { return engine.process(*first, *second, time, *output); }, 1); });
 }
 
 EXPORT int rife_devices(void* rife, int* slots)
@@ -693,7 +740,9 @@ EXPORT void rife_destroy(void* rife)
 
 EXPORT const char* rife_error()
 {
-    static thread_local std::string text;
-    text = logged.empty() || failure.empty() ? failure : failure + ": " + logged;
-    return text.c_str();
+    static thread_local char text[1028];
+    if (logged[0] == '\0' || failure[0] == '\0')
+        return failure;
+    snprintf(text, sizeof text, "%s: %s", failure, logged);
+    return text;
 }
