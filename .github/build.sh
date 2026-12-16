@@ -48,10 +48,7 @@ unpack() {
     echo "$1 does not have the pinned hash" >&2
     exit 1
   fi
-  case "$1" in
-    *.zip) unzip -q "$work/download" -d "$work" ;;
-    *) tar -xf "$work/download" -C "$work" ;;
-  esac
+  (cd "$work" && cmake -E tar xf download)
   rm "$work/download"
 }
 SOURCE_DATE_EPOCH="$(git -c safe.directory="$root" show -s --format=%ct HEAD)"
