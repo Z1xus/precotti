@@ -58,21 +58,36 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/cache@v6.1.0
+        if: runner.os == 'Linux'
+        id: ffmpeg-linux
+        with:
+          path: dist/ffmpeg
+          key: ffmpeg-${{ matrix.target }}-${{ hashFiles('.github/ffmpeg.sh') }}
+      - name: Linux FFmpeg tools
+        if: runner.os == 'Linux' && steps.ffmpeg-linux.outputs.cache-hit != 'true'
+        run: |
+          apt-get install -y --no-install-recommends meson nasm pkg-config python3 gcc g++ make libdrm-dev binutils
+      - uses: actions/cache@v6.1.0
         if: runner.os == 'macOS'
-        id: ffmpeg
+        id: ffmpeg-macos
         with:
           path: dist/ffmpeg
           key: ffmpeg-${{ matrix.target }}-${{ hashFiles('.github/build.sh') }}
       - name: Install NASM
-        if: matrix.target == 'x86_64-apple-darwin' && steps.ffmpeg.outputs.cache-hit != 'true'
+        if: matrix.target == 'x86_64-apple-darwin' && steps.ffmpeg-macos.outputs.cache-hit != 'true'
         run: brew install nasm
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
-          FFMPEG_CACHE_HIT: ${{ steps.ffmpeg.outputs.cache-hit }}
+          FFMPEG_CACHE_HIT: ${{ steps.ffmpeg-linux.outputs.cache-hit || steps.ffmpeg-macos.outputs.cache-hit || (runner.os == 'Windows' && 'true') }}
         run: |
           bash .github/build.sh "$TARGET"
-          if [[ "$TARGET" == x86_64-apple-darwin ]]; then
+          if [[ "$TARGET" == x86_64-unknown-linux-gnu ]]; then
+            for lib in dist/ffmpeg/lib/lib{avcodec,avformat,avutil,swscale,swresample}.so.*; do
+              [[ -L "$lib" ]] && continue
+              ! readelf -d "$lib" | grep -E 'NEEDED.*(libva|libdrm|libvulkan|libstdc\+\+|libz\.so)'
+            done
+          elif [[ "$TARGET" == x86_64-apple-darwin ]]; then
             lipo dist/bin/libinterpolini_rife.dylib -verify_arch x86_64
             for lib in dist/ffmpeg/lib/libavcodec.*.dylib; do lipo "$lib" -verify_arch x86_64; done
           fi
@@ -86,8 +101,46 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  ffmpeg-windows:
+    name: ffmpeg-x86_64-pc-windows-msvc
+    runs-on: ubuntu-24.04
+    container: debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Base tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v6.1.0
+        id: ffmpeg
+        with:
+          path: dist/ffmpeg
+          key: ffmpeg-x86_64-pc-windows-msvc-${{ hashFiles('.github/ffmpeg.sh') }}
+      - name: Build FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          apt-get install -y --no-install-recommends xz-utils cmake ninja-build meson nasm pkg-config python3 make gcc libc6-dev g++-mingw-w64-x86-64-posix llvm-16
+          bash .github/ffmpeg.sh x86_64-pc-windows-msvc dist/ffmpeg
+          for dll in dist/ffmpeg/bin/*.dll; do
+            ! llvm-readobj-16 --coff-imports "$dll" | grep -iE 'Name: (libgcc|libstdc\+\+|libwinpthread|zlib)'
+          done
+      - name: Pack
+        run: tar -cf ffmpeg-windows.tar -C dist ffmpeg
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ffmpeg-windows
+          path: ffmpeg-windows.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
   release:
-    needs: build
+    needs: [build, ffmpeg-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -104,10 +157,14 @@ jobs:
         run: |
           pids=()
           for part in *.tar; do
+            [[ "$part" == ffmpeg-windows.tar ]] && continue
             (
               mkdir "${part%.tar}"
               tar -xf "$part" -C "${part%.tar}"
-              tar --sort=name --mtime=1980-01-01 --owner=0 --group=0 --numeric-owner -cf - -C "${part%.tar}" . | gzip -n > "$part.gz"
+              if [[ "$part" == x86_64-pc-windows-msvc.tar ]]; then
+                tar -xf ffmpeg-windows.tar -C "${part%.tar}"
+              fi
+              tar --sort=name --mtime=1980-01-01 --owner=0 --group=0 --numeric-owner -cf - -C "${part%.tar}" . | gzip -9 -n > "$part.gz"
             ) &
             pids+=("$!")
           done

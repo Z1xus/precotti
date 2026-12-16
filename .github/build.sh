@@ -6,8 +6,6 @@ target="${1:?target is required}"
 output="${2:-dist}"
 ffmpeg_version=9.1
 ffmpeg_source=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
-ffmpeg_release=autobuild-2026-11-30-12-45
-ffmpeg_build=ffmpeg-n$ffmpeg_version-7-gb19b76de55
 x264_commit=c24e06c2e184345ceb33eb20a15d1024d9fd3497
 moltenvk_version=v1.4.2
 moltenvk_package=f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e
@@ -30,9 +28,6 @@ case "$target" in
         break
       fi
     done
-    folder="$ffmpeg_build-linux64-gpl-shared-$ffmpeg_version"
-    archive="$folder.tar.xz"
-    hash=85073619134aceab23f39b27e60fc7fed27a59e15b40ad12555b172bf4b595a5
     ;;
   x86_64-pc-windows-msvc)
     prefix='' suffix=.dll
@@ -50,9 +45,6 @@ case "$target" in
         -DCMAKE_AR=llvm-lib
       )
     fi
-    folder="$ffmpeg_build-win64-gpl-shared-$ffmpeg_version"
-    archive="$folder.zip"
-    hash=65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4
     ;;
   aarch64-apple-darwin | x86_64-apple-darwin)
     prefix=lib suffix=.dylib
@@ -76,7 +68,7 @@ mkdir -p "$work" "$output/bin/rife" "$output/licenses"
 sha() { sha256sum "$@" 2> /dev/null || shasum -a 256 "$@"; }
 # gets an archive, checks it against its pinned hash and unpacks it into the work folder
 unpack() {
-  curl -fsSL "$1" -o "$work/download"
+  curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "$1" -o "$work/download"
   if [[ "$(sha "$work/download" | cut -d' ' -f1)" != "$2" ]]; then
     echo "$1 does not have the pinned hash" >&2
     exit 1
@@ -99,9 +91,9 @@ if [[ "$target" != *-apple-darwin ]]; then
   # macos has no tensorrt
   cp "$work/rife/${prefix}interpolini_rife_trt$suffix" "$output/bin/"
   cp "$work/rife/_deps/tensorrt-src/LICENSE" "$output/licenses/tensorrt-headers.txt"
-
-  unpack "https://github.com/BtbN/FFmpeg-Builds/releases/download/$ffmpeg_release/$archive" "$hash"
-  mv "$work/$folder" "$output/ffmpeg"
+  if [[ "${FFMPEG_CACHE_HIT:-}" != true && "$(uname -s)" == Linux ]]; then
+    bash "$root/.github/ffmpeg.sh" "$target" "$output/ffmpeg"
+  fi
 else
   # apple killed vulkan so we bring our own
   unpack "https://github.com/KhronosGroup/MoltenVK/releases/download/$moltenvk_version/MoltenVK-macos.tar" "$moltenvk_package"
