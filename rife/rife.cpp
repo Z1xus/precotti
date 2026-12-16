@@ -637,7 +637,123 @@ auto guard(F body, decltype(body()) error) noexcept -> decltype(body())
     return error;
 }
 
-EXPORT void* rife_create(const char* models)
+namespace {
+
+struct VkDeviceId {
+    int index = -1;
+    bool has_uuid = false;
+    uint8_t uuid[16] = {};
+    bool has_pci = false;
+    uint32_t pci[4] = {};
+};
+
+// VK_EXT_pci_bus_info layout (spec 1.0, structure type 1000212000)
+struct VkPciBusInfoExt {
+    VkStructureType sType;
+    void* pNext;
+    uint32_t domain;
+    uint32_t bus;
+    uint32_t device;
+    uint32_t function;
+};
+
+bool has_device_ext(VkPhysicalDevice phys, const char* name)
+{
+    if (!ncnn::vkEnumerateDeviceExtensionProperties)
+        return false;
+    uint32_t count = 0;
+    if (ncnn::vkEnumerateDeviceExtensionProperties(phys, nullptr, &count, nullptr) != VK_SUCCESS || count == 0)
+        return false;
+    std::vector<VkExtensionProperties> exts(count);
+    if (ncnn::vkEnumerateDeviceExtensionProperties(phys, nullptr, &count, exts.data()) != VK_SUCCESS)
+        return false;
+    for (const auto& ext : exts) {
+        if (std::strcmp(ext.extensionName, name) == 0)
+            return true;
+    }
+    return false;
+}
+
+VkDeviceId query_vk_id(int index)
+{
+    VkDeviceId out;
+    out.index = index;
+    if (!ncnn::vkGetPhysicalDeviceProperties2KHR)
+        return out;
+    const ncnn::GpuInfo& info = ncnn::get_gpu_info(index);
+    VkPhysicalDevice phys = info.physicalDevice();
+    VkPhysicalDeviceIDProperties id = {};
+    id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPciBusInfoExt pci = {};
+    const bool want_pci = has_device_ext(phys, "VK_EXT_pci_bus_info");
+    if (want_pci) {
+        pci.sType = (VkStructureType)1000212000;
+        id.pNext = &pci;
+    }
+    VkPhysicalDeviceProperties2KHR properties = {};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR;
+    properties.pNext = &id;
+    ncnn::vkGetPhysicalDeviceProperties2KHR(phys, &properties);
+    for (uint8_t b : id.deviceUUID) {
+        if (b != 0) {
+            out.has_uuid = true;
+            break;
+        }
+    }
+    if (out.has_uuid)
+        std::memcpy(out.uuid, id.deviceUUID, sizeof(out.uuid));
+    if (want_pci) {
+        out.has_pci = true;
+        out.pci[0] = pci.domain;
+        out.pci[1] = pci.bus;
+        out.pci[2] = pci.device;
+        out.pci[3] = pci.function;
+    }
+    return out;
+}
+
+std::vector<int> match_vk_keys(const std::vector<int>& order, const char* const* keys, int count)
+{
+    std::vector<VkDeviceId> ids;
+    ids.reserve(order.size());
+    for (int index : order)
+        ids.push_back(query_vk_id(index));
+    std::vector<int> picked;
+    for (int i = 0; i < count; i++) {
+        const char* raw = keys ? keys[i] : nullptr;
+        const GpuKey key = parse_gpu_key(raw);
+        int matched = -1;
+        if (key.kind == GpuKey::UUID) {
+            for (const auto& dev : ids) {
+                if (dev.has_uuid && std::memcmp(dev.uuid, key.uuid, sizeof(key.uuid)) == 0) {
+                    matched = dev.index;
+                    break;
+                }
+            }
+        } else if (key.kind == GpuKey::PCI) {
+            for (const auto& dev : ids) {
+                if (dev.has_pci && std::memcmp(dev.pci, key.pci, sizeof(key.pci)) == 0) {
+                    matched = dev.index;
+                    break;
+                }
+            }
+        } else if (key.kind == GpuKey::RANK) {
+            if (key.rank >= 0 && (size_t)key.rank < order.size())
+                matched = order[(size_t)key.rank];
+        }
+        if (matched < 0) {
+            std::fprintf(stderr, "precotti: vulkan gpu key '%s' did not match\n", raw ? raw : "");
+            continue;
+        }
+        if (std::find(picked.begin(), picked.end(), matched) == picked.end())
+            picked.push_back(matched);
+    }
+    return picked;
+}
+
+}
+
+EXPORT void* rife_create_on(const char* models, const char* const* keys, int count)
 {
     return guard([&]() -> void* {
         failure[0] = '\0';
@@ -653,12 +769,21 @@ EXPORT void* rife_create(const char* models)
         auto group = std::make_unique<Group>();
         group->models = models ? models : "";
         auto candidates = ranked();
-        for (size_t i = 0; i < candidates.size(); i++) {
-            auto rife = std::make_unique<Rife>();
-            if (guard([&] { return rife->load(models, candidates[i], true); }, false)) {
-                group->add(std::move(rife));
-                group->fallback.assign(candidates.begin() + (ptrdiff_t)i + 1, candidates.end());
-                break;
+        const std::vector<int> chosen = (keys && count > 0) ? match_vk_keys(candidates, keys, count) : std::vector<int> {};
+        if (!chosen.empty()) {
+            for (size_t i = 0; i < chosen.size(); i++) {
+                auto rife = std::make_unique<Rife>();
+                if (guard([&] { return rife->load(group->models, chosen[i], i == 0); }, false))
+                    group->add(std::move(rife));
+            }
+        } else {
+            for (size_t i = 0; i < candidates.size(); i++) {
+                auto rife = std::make_unique<Rife>();
+                if (guard([&] { return rife->load(group->models, candidates[i], true); }, false)) {
+                    group->add(std::move(rife));
+                    group->fallback.assign(candidates.begin() + (ptrdiff_t)i + 1, candidates.end());
+                    break;
+                }
             }
         }
         if (!group->count()) {
@@ -670,6 +795,11 @@ EXPORT void* rife_create(const char* models)
         alive.insert(group.get());
         return group.release();
     }, nullptr);
+}
+
+EXPORT void* rife_create(const char* models)
+{
+    return rife_create_on(models, nullptr, 0);
 }
 
 // the app calls it before exit, so no gpu call runs at unload

@@ -583,24 +583,123 @@ EXPORT int rife_tensorrt_major()
     return NV_TENSORRT_MAJOR;
 }
 
-EXPORT void* rife_create(const char* models)
+namespace {
+
+struct CudaDeviceId {
+    int index = -1;
+    bool has_uuid = false;
+    uint8_t uuid[16] = {};
+    bool has_pci = false;
+    uint32_t pci[4] = {};
+};
+
+std::vector<CudaDeviceId> query_cuda_ids(int count)
+{
+#if _WIN32
+    HMODULE driver = LoadLibraryA("nvcuda.dll");
+    const auto find = [&](const char* name) { return driver ? (void*)GetProcAddress(driver, name) : nullptr; };
+#else
+    void* driver = dlopen("libcuda.so.1", RTLD_LAZY);
+    const auto find = [&](const char* name) { return driver ? dlsym(driver, name) : nullptr; };
+#endif
+    const auto cu_init = (int (*)(unsigned))find("cuInit");
+    const auto cu_get = (int (*)(int*, int))find("cuDeviceGet");
+    const auto cu_by_pci = (int (*)(int*, const char*))find("cuDeviceGetByPCIBusId");
+    const auto cu_uuid = (int (*)(uint8_t*, int))find("cuDeviceGetUuid");
+    const bool driver_ok = cu_init && cu_uuid && cu_init(0) == 0;
+
+    std::vector<CudaDeviceId> ids;
+    ids.reserve((size_t)count);
+    for (int i = 0; i < count; i++) {
+        CudaDeviceId dev;
+        dev.index = i;
+        char bus[64] = {};
+        if (cuda_device_pci(bus, (int)sizeof(bus), i) == 0 && parse_pci_text(bus, dev.pci))
+            dev.has_pci = true;
+        if (driver_ok) {
+            int cu_dev = -1;
+            const bool found = (dev.has_pci && cu_by_pci && cu_by_pci(&cu_dev, bus) == 0)
+                || (cu_get && cu_get(&cu_dev, i) == 0);
+            if (found && cu_uuid(dev.uuid, cu_dev) == 0) {
+                for (uint8_t b : dev.uuid) {
+                    if (b != 0) {
+                        dev.has_uuid = true;
+                        break;
+                    }
+                }
+            }
+        }
+        ids.push_back(dev);
+    }
+    return ids;
+}
+
+std::vector<int> match_cuda_keys(int device_count, const char* const* keys, int count)
+{
+    const std::vector<CudaDeviceId> ids = query_cuda_ids(device_count);
+    std::vector<int> picked;
+    for (int i = 0; i < count; i++) {
+        const char* raw = keys ? keys[i] : nullptr;
+        const GpuKey key = parse_gpu_key(raw);
+        int matched = -1;
+        if (key.kind == GpuKey::UUID) {
+            for (const auto& dev : ids) {
+                if (dev.has_uuid && std::memcmp(dev.uuid, key.uuid, sizeof(key.uuid)) == 0) {
+                    matched = dev.index;
+                    break;
+                }
+            }
+        } else if (key.kind == GpuKey::PCI) {
+            for (const auto& dev : ids) {
+                if (dev.has_pci && std::memcmp(dev.pci, key.pci, sizeof(key.pci)) == 0) {
+                    matched = dev.index;
+                    break;
+                }
+            }
+        } else if (key.kind == GpuKey::RANK) {
+            if (key.rank >= 0 && key.rank < device_count)
+                matched = key.rank;
+        }
+        if (matched < 0) {
+            std::fprintf(stderr, "precotti: tensorrt gpu key '%s' did not match\n", raw ? raw : "");
+            continue;
+        }
+        if (std::find(picked.begin(), picked.end(), matched) == picked.end())
+            picked.push_back(matched);
+    }
+    return picked;
+}
+
+}
+
+EXPORT void* rife_create_on(const char* models, const char* const* keys, int count)
 {
     return guard(
         [&]() -> void* {
             forget();
             if (!load_libraries())
                 return nullptr;
-            int count = 0;
-            if (!cuda_ok(cuda_device_count(&count)) || count < 1)
+            int devices = 0;
+            if (!cuda_ok(cuda_device_count(&devices)) || devices < 1)
                 return nullptr;
+            std::vector<int> chosen = (keys && count > 0) ? match_cuda_keys(devices, keys, count) : std::vector<int> {};
+            if (chosen.empty())
+                chosen.push_back(0);
             auto group = std::make_unique<Devices<Rife>>();
-            auto engine = std::make_unique<Rife>();
-            engine->folder = std::filesystem::u8path(models);
-            engine->device = 0;
-            group->add(std::move(engine));
+            for (int device : chosen) {
+                auto engine = std::make_unique<Rife>();
+                engine->folder = std::filesystem::u8path(models ? models : "");
+                engine->device = device;
+                group->add(std::move(engine));
+            }
             return group.release();
         },
         nullptr);
+}
+
+EXPORT void* rife_create(const char* models)
+{
+    return rife_create_on(models, nullptr, 0);
 }
 
 EXPORT int rife_prepare_depth(void* rife, int width, int height, int matrix, int full, int yuv444, int bits, void (*report)(void*, float), void* user)

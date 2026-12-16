@@ -80,6 +80,7 @@ int32_t (*library_version)();
 void* (*create_builder)(void*, int32_t);
 void* (*create_runtime)(void*, int32_t);
 int (*cuda_device_count)(int*);
+int (*cuda_device_pci)(char*, int, int);
 int (*cuda_get_device)(int*);
 int (*cuda_set_device)(int);
 int (*cuda_malloc)(void**, size_t);
@@ -241,7 +242,8 @@ bool load_libraries()
     }
     loaded = bind(create_builder, infer, "createInferBuilder_INTERNAL") && bind(create_runtime, infer, "createInferRuntime_INTERNAL")
         && bind(plugin_registry, infer, "getPluginRegistry") && bind(cuda_device_count, cuda, "cudaGetDeviceCount")
-        && bind(cuda_get_device, cuda, "cudaGetDevice") && bind(cuda_set_device, cuda, "cudaSetDevice") && bind(cuda_malloc, cuda, "cudaMalloc")
+        && bind(cuda_device_pci, cuda, "cudaDeviceGetPCIBusId") && bind(cuda_get_device, cuda, "cudaGetDevice")
+        && bind(cuda_set_device, cuda, "cudaSetDevice") && bind(cuda_malloc, cuda, "cudaMalloc")
         && bind(cuda_free, cuda, "cudaFree") && bind(cuda_mem_info, cuda, "cudaMemGetInfo") && bind(cuda_malloc_host, cuda, "cudaMallocHost")
         && bind(cuda_free_host, cuda, "cudaFreeHost") && bind(cuda_memcpy, cuda, "cudaMemcpyAsync")
         && bind(cuda_stream_create, cuda, "cudaStreamCreateWithFlags") && bind(cuda_stream_destroy, cuda, "cudaStreamDestroy")
