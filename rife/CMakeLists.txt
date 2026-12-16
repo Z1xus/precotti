@@ -9,7 +9,10 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_compile_options(-flto=thin)
-    if(NOT MSVC)
+    if(MSVC)
+        # github windows-2025 pairs newer vs stl headers with llvm 20 clang-cl
+        add_compile_definitions(_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH)
+    else()
         add_link_options(-flto=thin)
     endif()
 else()

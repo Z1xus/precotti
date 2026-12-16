@@ -38,6 +38,10 @@ case "$target" in
     prefix='' suffix=.dll
     llvm_bin="/c/Program Files/LLVM/bin"
     if [[ -d "$llvm_bin" ]]; then export PATH="$llvm_bin:$PATH"; fi
+    if [[ -n "${VCToolsInstallDir:-}" ]]; then
+      vs_llvm="$(cygpath -u "$VCToolsInstallDir")/../../Llvm/x64/bin"
+      if [[ -d "$vs_llvm" ]]; then export PATH="$vs_llvm:$PATH"; fi
+    fi
     if command -v clang-cl > /dev/null 2>&1 && command -v lld-link > /dev/null 2>&1 && command -v llvm-lib > /dev/null 2>&1; then
       cmake_args+=(
         -DCMAKE_C_COMPILER=clang-cl
