@@ -4,12 +4,22 @@ project(interpolini_rife LANGUAGES C CXX)
 set(CMAKE_BUILD_TYPE Release)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON CACHE BOOL "")
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    add_compile_options(-flto=thin)
+    if(NOT MSVC)
+        add_link_options(-flto=thin)
+    endif()
+else()
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON CACHE BOOL "")
+endif()
+
 include(FetchContent)
 
+# pin version so platform.h and user pipeline caches stay stable across rebuilds
+set(NCNN_VERSION "20261216" CACHE STRING "")
 set(NCNN_VULKAN ON CACHE BOOL "")
 set(NCNN_SHARED_LIB OFF CACHE BOOL "")
 set(NCNN_OPENMP OFF CACHE BOOL "")
@@ -21,16 +31,48 @@ set(NCNN_BUILD_EXAMPLES OFF CACHE BOOL "")
 set(NCNN_DISABLE_RTTI ON CACHE BOOL "")
 set(NCNN_DISABLE_EXCEPTION OFF CACHE BOOL "")
 set(NCNN_INT8 OFF CACHE BOOL "")
+set(NCNN_BF16 OFF CACHE BOOL "")
+set(NCNN_WEIGHT_QUANT OFF CACHE BOOL "")
+set(NCNN_C_API OFF CACHE BOOL "")
+set(NCNN_BATCH OFF CACHE BOOL "")
+set(NCNN_VALIDATION OFF CACHE BOOL "")
+set(NCNN_PIXEL OFF CACHE BOOL "")
 set(NCNN_PIXEL_ROTATE OFF CACHE BOOL "")
 set(NCNN_PIXEL_AFFINE OFF CACHE BOOL "")
 set(NCNN_PIXEL_DRAWING OFF CACHE BOOL "")
+# rife runs on vulkan only, skip unused cpu simd dispatch variants
+set(NCNN_RUNTIME_CPU OFF CACHE BOOL "")
+foreach(_isa SSE2 AVX AVX2 AVX512 FMA FMA4 XOP F16C AVXVNNI AVXVNNIINT8 AVXVNNIINT16 AVXNECONVERT
+    AVX512VNNI AVX512BF16 AVX512FP16 VFPV4 ARM82 ARM82DOT ARM82FP16FML ARM84BF16 ARM84I8MM
+    ARM86SVE ARM86SVE2 ARM86SVEBF16 ARM86SVEI8MM ARM86SVEF32MM)
+    set(NCNN_${_isa} OFF CACHE BOOL "")
+endforeach()
 
 FetchContent_Declare(ncnn
-    GIT_REPOSITORY https://github.com/Tencent/ncnn.git
-    GIT_TAG 7e36d25cb153092ba87a60530455c7376fedf452
-    GIT_SUBMODULES glslang
+    URL https://github.com/Tencent/ncnn/archive/7e36d25cb153092ba87a60530455c7376fedf452.tar.gz
+    URL_HASH SHA256=5197a2ea772c97e8bc74547fe37f833d494476603a30bd5216371ea0c1751ba1
+    SOURCE_SUBDIR none
     PATCH_COMMAND ${CMAKE_COMMAND} -Dfile=src/platform.h.in -P ${CMAKE_CURRENT_SOURCE_DIR}/log.cmake)
 FetchContent_MakeAvailable(ncnn)
+FetchContent_Declare(glslang
+    URL https://github.com/nihui/glslang/archive/780b6a209132dc74e99458f62ebe5fa7e57c41cf.tar.gz
+    URL_HASH SHA256=9c80e985ae0ea5c7b6a0d59b99de3058ba170fcc0589a913023d12c3473a3617
+    SOURCE_DIR ${ncnn_SOURCE_DIR}/glslang
+    SOURCE_SUBDIR none)
+FetchContent_MakeAvailable(glslang)
+
+# keep only the layers rife and ncnn vulkan internals instantiate
+file(STRINGS "${ncnn_SOURCE_DIR}/src/CMakeLists.txt" _ncnn_layers REGEX "^ncnn_add_layer\\(")
+set(_keep_layers convolution padding reshape packing cast)
+foreach(_line IN LISTS _ncnn_layers)
+    string(REGEX REPLACE "^ncnn_add_layer\\(([A-Za-z0-9_]+).*" "\\1" _layer "${_line}")
+    string(TOLOWER "${_layer}" _layer)
+    if(NOT _layer IN_LIST _keep_layers)
+        set(WITH_LAYER_${_layer} OFF CACHE BOOL "" FORCE)
+    endif()
+endforeach()
+
+add_subdirectory(${ncnn_SOURCE_DIR} ${ncnn_BINARY_DIR} EXCLUDE_FROM_ALL)
 
 # the models come from this fork of rife-ncnn-vulkan
 set(fork https://raw.githubusercontent.com/TNTwise/rife-ncnn-vulkan/13338e38debe2e400b3eeecf6792312d01a692f9)
