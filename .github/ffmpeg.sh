@@ -21,7 +21,7 @@ libva_commit=f052e984e0c8bf10784198cc311b23c567b1367f
 implib_commit=a3e167cf978a5b8a38ec0f710d8c4331e8dcdd9a
 
 case "$target" in
-  x86_64-unknown-linux-gnu | x86_64-pc-windows-msvc) ;;
+  x86_64-unknown-linux-gnu | x86_64-pc-windows-msvc | aarch64-apple-darwin | x86_64-apple-darwin) ;;
   *)
     echo "unsupported ffmpeg target: $target" >&2
     exit 1
@@ -56,13 +56,119 @@ fetch_tar() {
   local url="$1" hash="$2" dest="$3"
   [[ -d "$dest" ]] && return 0
   curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL "$url" -o "$work/download"
-  if [[ "$(sha256sum "$work/download" | cut -d' ' -f1)" != "$hash" ]]; then
+  local actual
+  actual="$(sha256sum "$work/download" 2> /dev/null || shasum -a 256 "$work/download")"
+  if [[ "${actual%% *}" != "$hash" ]]; then
     echo "$url does not have the pinned hash" >&2
     exit 1
   fi
   tar -xf "$work/download" -C "$work"
   rm "$work/download"
 }
+
+if [[ "$target" == *-apple-darwin ]]; then
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+  arch=aarch64
+  [[ "$target" == x86_64-* ]] && arch=x86_64
+  x264_args=(--prefix="$prefix" --enable-static --enable-pic --disable-cli --disable-lavf --disable-swscale --bit-depth=all)
+  ff_args=(
+    --prefix="$stage"
+    --install-name-dir=@rpath
+    --pkg-config=pkg-config
+    --pkg-config-flags=--static
+    --enable-shared
+    --disable-static
+    --disable-debug
+    --disable-programs
+    --disable-doc
+    --disable-avdevice
+    --disable-avfilter
+    --disable-autodetect
+    --disable-encoders
+    "--enable-encoder=libx264,h264_videotoolbox,hevc_videotoolbox,mjpeg,aac,aac_at"
+    --enable-videotoolbox
+    --enable-audiotoolbox
+    --enable-zlib
+    --enable-gpl
+    --enable-libx264
+  )
+  if [[ "$(uname -s)" == Linux ]]; then
+    : "${SDKROOT:?SDKROOT is required to cross-compile macOS FFmpeg on Linux}"
+    cc="clang --target=$target --sysroot=$SDKROOT -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+    cxx="clang++ --target=$target --sysroot=$SDKROOT -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+    ldflags="-fuse-ld=lld --target=$target --sysroot=$SDKROOT -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -Wl,-x"
+    as="$cc"
+    [[ "$target" == x86_64-* ]] && as=nasm
+    # llvm-strip -x drops referenced local macho symbols in nasm objects
+    x264_env=(CC="$cc" AS="$as" AR=llvm-ar RANLIB=llvm-ranlib STRIP='' LDFLAGS="$ldflags")
+    x264_args+=(--host="$target")
+    ff_args+=(
+      --enable-cross-compile
+      "--arch=$arch"
+      --target-os=darwin
+      --host-cc=clang
+      "--cc=$cc"
+      "--cxx=$cxx"
+      --ar=llvm-ar
+      --ranlib=llvm-ranlib
+      --nm=llvm-nm
+      --disable-stripping
+      "--extra-ldflags=$ldflags"
+    )
+  else
+    x264_env=()
+    if [[ "$target" == x86_64-apple-darwin && "$(uname -m)" != x86_64 ]]; then
+      x264_args+=(--host=x86_64-apple-darwin)
+      ff_args+=(--enable-cross-compile --arch=x86_64 --target-os=darwin '--extra-cflags=-arch x86_64' '--extra-ldflags=-arch x86_64')
+    fi
+  fi
+
+  fetch_git "$work/x264" https://github.com/mirror/x264.git "$x264_commit"
+  if [[ ! -f "$prefix/lib/libx264.a" ]]; then
+    (
+      cd "$work/x264"
+      env ${x264_env[@]+"${x264_env[@]}"} ./configure "${x264_args[@]}"
+      make -j"$jobs" install
+    )
+  fi
+
+  fetch_tar "https://ffmpeg.org/releases/ffmpeg-$ffmpeg_version.tar.xz" "$ffmpeg_source" "$work/ffmpeg-$ffmpeg_version"
+  rm -rf "$stage" "$work/ffmpeg-build"
+  mkdir -p "$work/ffmpeg-build"
+  (
+    cd "$work/ffmpeg-build"
+    env -u PKG_CONFIG_PATH PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig" \
+      "$work/ffmpeg-$ffmpeg_version/configure" "${ff_args[@]}" || {
+      tail -n 60 ffbuild/config.log >&2
+      exit 1
+    }
+    make -j"$jobs" install
+  )
+
+  rm -rf "$output"
+  mkdir -p "$output/include" "$output/lib/pkgconfig"
+  cp -r "$stage/include/." "$output/include/"
+  cp -a "$stage/lib/pkgconfig/"*.pc "$output/lib/pkgconfig/"
+  for pc in "$output/lib/pkgconfig/"*.pc; do
+    # shellcheck disable=SC2016
+    sed -e 's|^prefix=.*|prefix=${pcfiledir}/../..|' -e '/^Libs\.private:/d' "$pc" > "$pc.tmp"
+    mv "$pc.tmp" "$pc"
+  done
+  cp -a "$stage/lib/"*.dylib "$output/lib/"
+  {
+    for item in \
+      "FFmpeg:$work/ffmpeg-$ffmpeg_version/COPYING.GPLv2" \
+      "x264:$work/x264/COPYING"; do
+      name="${item%%:*}"
+      file="${item#*:}"
+      [[ -f "$file" ]] || continue
+      printf '=== %s ===\n\n' "$name"
+      cat "$file"
+      printf '\n\n'
+    done
+  } > "$output/LICENSE.txt"
+  exit 0
+fi
 
 if [[ "$target" == x86_64-pc-windows-msvc ]]; then
   cross=x86_64-w64-mingw32

@@ -19,78 +19,112 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-gnu
             # bookworm-slim gives glibc 2.36 compatibility with a minimal image pull
             container: debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-          - runner: windows-2025
-            target: x86_64-pc-windows-msvc
-          - runner: macos-15
-            target: aarch64-apple-darwin
-          - runner: macos-15
-            target: x86_64-apple-darwin
-    runs-on: ${{ matrix.runner }}
+          - target: x86_64-pc-windows-msvc
+          - target: aarch64-apple-darwin
+          - target: x86_64-apple-darwin
+    runs-on: ubuntu-24.04
     container: ${{ matrix.container }}
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
     defaults:
       run:
         shell: bash
     steps:
-      - name: Linux tools
-        if: runner.os == 'Linux'
+      - name: Checkout tools
+        if: matrix.container != ''
         run: |
           apt-get update
-          # clang 16 or newer, the ptx of clang 14 runs 10% slower
-          apt-get install -y --no-install-recommends ca-certificates curl git xz-utils cmake ninja-build clang-16 lld-16 llvm-16
-      - name: Windows tools
-        if: runner.os == 'Windows'
-        shell: cmd
-        run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_INSTALL=%%i"
-          if not defined VS_INSTALL exit /b 1
-          call "%VS_INSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
-          if errorlevel 1 exit /b 1
-          echo PATH=%PATH%>> "%GITHUB_ENV%"
-          echo LIB=%LIB%>> "%GITHUB_ENV%"
-          echo INCLUDE=%INCLUDE%>> "%GITHUB_ENV%"
+          apt-get install -y --no-install-recommends ca-certificates curl git
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      - name: Versions
+        id: ver
+        run: |
+          awk -F= '/^(sdk_version|xwin_version)=/ {print $1 "=" $2}' .github/build.sh >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6.1.0
-        if: runner.os == 'Linux'
-        id: ffmpeg-linux
+        id: ffmpeg
         with:
           path: dist/ffmpeg
           key: ffmpeg-${{ matrix.target }}-${{ hashFiles('.github/ffmpeg.sh') }}
-      - name: Linux FFmpeg tools
-        if: runner.os == 'Linux' && steps.ffmpeg-linux.outputs.cache-hit != 'true'
-        run: |
-          apt-get install -y --no-install-recommends meson nasm pkg-config python3 gcc g++ make libdrm-dev binutils
       - uses: actions/cache@v6.1.0
-        if: runner.os == 'macOS'
-        id: ffmpeg-macos
+        if: matrix.target == 'x86_64-pc-windows-msvc'
         with:
-          path: dist/ffmpeg
-          key: ffmpeg-${{ matrix.target }}-${{ hashFiles('.github/build.sh') }}
-      - name: Install NASM
-        if: matrix.target == 'x86_64-apple-darwin' && steps.ffmpeg-macos.outputs.cache-hit != 'true'
-        run: brew install nasm
+          path: target/xwin-${{ steps.ver.outputs.xwin_version }}
+          key: xwin-${{ steps.ver.outputs.xwin_version }}
+      - uses: actions/cache@v6.1.0
+        if: startsWith(matrix.target, 'aarch64-apple-') || startsWith(matrix.target, 'x86_64-apple-')
+        with:
+          path: target/MacOSX${{ steps.ver.outputs.sdk_version }}.sdk
+          key: macos-sdk-${{ steps.ver.outputs.sdk_version }}
+      - uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.target }}-${{ hashFiles('rife/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.target }}-${{ hashFiles('rife/CMakeLists.txt') }}-
+            ccache-${{ matrix.target }}-
+      - name: Linux tools
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          # clang 16 or newer, the ptx of clang 14 runs 10% slower
+          pkgs=(xz-utils cmake ninja-build clang-16 lld-16 llvm-16 binutils ccache)
+          if [[ "${{ steps.ffmpeg.outputs.cache-hit }}" != true ]]; then
+            pkgs+=(meson nasm pkg-config python3 gcc g++ make libdrm-dev)
+          fi
+          apt-get install -y --no-install-recommends "${pkgs[@]}"
+      - name: Cross tools
+        if: matrix.target != 'x86_64-unknown-linux-gnu'
+        run: |
+          pkgs=(cmake ninja-build clang-20 lld-20 llvm-20 ccache)
+          if [[ "${{ steps.ffmpeg.outputs.cache-hit }}" != true ]]; then
+            if [[ "${{ matrix.target }}" == x86_64-pc-windows-msvc ]]; then
+              pkgs+=(meson nasm pkg-config python3 make gcc libc6-dev g++-mingw-w64-x86-64-posix)
+            else
+              pkgs+=(nasm pkg-config make)
+            fi
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          echo '/usr/lib/llvm-20/bin' >> "$GITHUB_PATH"
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
-          FFMPEG_CACHE_HIT: ${{ steps.ffmpeg-linux.outputs.cache-hit || steps.ffmpeg-macos.outputs.cache-hit || (runner.os == 'Windows' && 'true') }}
+          FFMPEG_CACHE_HIT: ${{ steps.ffmpeg.outputs.cache-hit }}
         run: |
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          export CCACHE_BASEDIR="$PWD"
+          export CCACHE_NOHASHDIR=1
           bash .github/build.sh "$TARGET"
-          if [[ "$TARGET" == x86_64-unknown-linux-gnu ]]; then
-            for lib in dist/ffmpeg/lib/lib{avcodec,avformat,avutil,swscale,swresample}.so.*; do
-              [[ -L "$lib" ]] && continue
-              ! readelf -d "$lib" | grep -E 'NEEDED.*(libva|libdrm|libvulkan|libstdc\+\+|libz\.so)'
-            done
-          elif [[ "$TARGET" == x86_64-apple-darwin ]]; then
-            lipo dist/bin/libinterpolini_rife.dylib -verify_arch x86_64
-            for lib in dist/ffmpeg/lib/libavcodec.*.dylib; do lipo "$lib" -verify_arch x86_64; done
-          fi
+          case "$TARGET" in
+            x86_64-unknown-linux-gnu)
+              for lib in dist/ffmpeg/lib/lib{avcodec,avformat,avutil,swscale,swresample}.so.*; do
+                [[ -L "$lib" ]] && continue
+                ! readelf -d "$lib" | grep -E 'NEEDED.*(libva|libdrm|libvulkan|libstdc\+\+|libz\.so)'
+              done
+              ;;
+            x86_64-pc-windows-msvc)
+              for dll in dist/bin/interpolini_rife.dll dist/bin/interpolini_rife_trt.dll dist/ffmpeg/bin/*.dll; do
+                ! llvm-readobj --coff-imports "$dll" | grep -iE 'Name: (libgcc|libstdc\+\+|libwinpthread|zlib|vcruntime|msvcp)'
+              done
+              llvm-readobj --coff-exports dist/bin/interpolini_rife.dll | grep 'Name: rife_process' > /dev/null
+              llvm-readobj --coff-exports dist/bin/interpolini_rife_trt.dll | grep 'Name: rife_tensorrt_major' > /dev/null
+              ;;
+            aarch64-apple-darwin)
+              for lib in dist/bin/libinterpolini_rife.dylib dist/ffmpeg/lib/libavcodec.*.dylib; do
+                [[ -L "$lib" ]] && continue
+                file "$lib" | grep 'Mach-O 64-bit arm64' > /dev/null
+                llvm-objdump --macho --private-headers "$lib" | grep 'LC_CODE_SIGNATURE' > /dev/null
+              done
+              ;;
+            x86_64-apple-darwin)
+              for lib in dist/bin/libinterpolini_rife.dylib dist/ffmpeg/lib/libavcodec.*.dylib; do
+                [[ -L "$lib" ]] && continue
+                file "$lib" | grep 'Mach-O 64-bit x86_64' > /dev/null
+              done
+              ;;
+          esac
           # an artifact drops the links and the mark of a program from its files, a tar keeps them
           tar -cf "$TARGET.tar" -C dist .
       - uses: actions/upload-artifact@v7.0.2
@@ -101,46 +135,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  ffmpeg-windows:
-    name: ffmpeg-x86_64-pc-windows-msvc
-    runs-on: ubuntu-24.04
-    container: debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Base tools
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/cache@v6.1.0
-        id: ffmpeg
-        with:
-          path: dist/ffmpeg
-          key: ffmpeg-x86_64-pc-windows-msvc-${{ hashFiles('.github/ffmpeg.sh') }}
-      - name: Build FFmpeg
-        if: steps.ffmpeg.outputs.cache-hit != 'true'
-        run: |
-          apt-get install -y --no-install-recommends xz-utils cmake ninja-build meson nasm pkg-config python3 make gcc libc6-dev g++-mingw-w64-x86-64-posix llvm-16
-          bash .github/ffmpeg.sh x86_64-pc-windows-msvc dist/ffmpeg
-          for dll in dist/ffmpeg/bin/*.dll; do
-            ! llvm-readobj-16 --coff-imports "$dll" | grep -iE 'Name: (libgcc|libstdc\+\+|libwinpthread|zlib)'
-          done
-      - name: Pack
-        run: tar -cf ffmpeg-windows.tar -C dist ffmpeg
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: ffmpeg-windows
-          path: ffmpeg-windows.tar
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 7
-
   release:
-    needs: [build, ffmpeg-windows]
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -157,13 +153,9 @@ jobs:
         run: |
           pids=()
           for part in *.tar; do
-            [[ "$part" == ffmpeg-windows.tar ]] && continue
             (
               mkdir "${part%.tar}"
               tar -xf "$part" -C "${part%.tar}"
-              if [[ "$part" == x86_64-pc-windows-msvc.tar ]]; then
-                tar -xf ffmpeg-windows.tar -C "${part%.tar}"
-              fi
               tar --sort=name --mtime=1980-01-01 --owner=0 --group=0 --numeric-owner -cf - -C "${part%.tar}" . | gzip -9 -n > "$part.gz"
             ) &
             pids+=("$!")
