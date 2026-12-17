@@ -81,7 +81,7 @@ export SOURCE_DATE_EPOCH
 export TZ=UTC
 export LC_ALL=C
 
-cmake -S rife -B "$work/rife" -G Ninja -U FETCHCONTENT_FULLY_DISCONNECTED "${cmake_args[@]}"
+cmake -S rife -B "$work/rife" -G Ninja -U FETCHCONTENT_FULLY_DISCONNECTED ${cmake_args[@]+"${cmake_args[@]}"}
 cmake --build "$work/rife"
 cp -r "$work/rife/models/rife-v4.6" "$output/bin/rife/"
 cp "$work/rife/${prefix}interpolini_rife$suffix" "$output/bin/"
@@ -114,7 +114,7 @@ if [[ "$target" == *-apple-darwin && "${FFMPEG_CACHE_HIT:-}" != true ]]; then
   git -C "$work/x264" checkout -q FETCH_HEAD
   (
     cd "$work/x264"
-    ./configure --prefix="$work/x264-built" --enable-static --enable-pic --disable-cli "${x264_args[@]}"
+    ./configure --prefix="$work/x264-built" --enable-static --enable-pic --disable-cli ${x264_args[@]+"${x264_args[@]}"}
     make -j"$jobs" install
   )
   unpack "https://ffmpeg.org/releases/ffmpeg-$ffmpeg_version.tar.xz" "$ffmpeg_source"
@@ -123,7 +123,7 @@ if [[ "$target" == *-apple-darwin && "${FFMPEG_CACHE_HIT:-}" != true ]]; then
     PKG_CONFIG_PATH="$work/x264-built/lib/pkgconfig" ./configure --prefix="$output/ffmpeg" --install-name-dir=@rpath \
       --enable-shared --disable-static --disable-programs --disable-doc --disable-avdevice --disable-avfilter \
       --disable-autodetect --enable-videotoolbox --enable-audiotoolbox --enable-zlib --enable-gpl --enable-libx264 \
-      "${ffmpeg_args[@]}"
+      ${ffmpeg_args[@]+"${ffmpeg_args[@]}"}
     make -j"$jobs" install
     cp COPYING.GPLv2 "$output/ffmpeg/LICENSE.txt"
   )
