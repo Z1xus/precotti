@@ -15,6 +15,7 @@
 #include "paramdict.h"
 #include "pipeline.h"
 
+#include "exchange.h"
 #include "network.h"
 
 #include "compose.comp.hex.h"
@@ -22,8 +23,6 @@
 #include "join.comp.hex.h"
 
 namespace {
-
-struct Lost { };
 
 // the flow net of rife as convolutions with one shader step between them, in one command buffer
 // the convolutions are cooperative matrix shaders on tensors with 16 channels in a pixel, or those of ncnn without that support

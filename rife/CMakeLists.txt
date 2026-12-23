@@ -55,7 +55,7 @@ FetchContent_Declare(ncnn
     URL https://github.com/Tencent/ncnn/archive/7e36d25cb153092ba87a60530455c7376fedf452.tar.gz
     URL_HASH SHA256=5197a2ea772c97e8bc74547fe37f833d494476603a30bd5216371ea0c1751ba1
     SOURCE_SUBDIR none
-    PATCH_COMMAND ${CMAKE_COMMAND} -Dfile=src/platform.h.in -P ${CMAKE_CURRENT_SOURCE_DIR}/log.cmake)
+    PATCH_COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/ncnn.cmake)
 FetchContent_MakeAvailable(ncnn)
 FetchContent_Declare(glslang
     URL https://github.com/nihui/glslang/archive/780b6a209132dc74e99458f62ebe5fa7e57c41cf.tar.gz
