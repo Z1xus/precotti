@@ -17,6 +17,8 @@ struct Picture {
 // a new one has a plane of luma and a plane of chroma pairs, a finished one has three planes
 struct YuvLayout {
     int width = 0, height = 0, half = 1, depth = 8;
+    // the pixels of a side of the picture in a pixel of the net
+    int shrink = 1;
     // the size of the luma plane, with room after the picture
     int pitch = 0, rows = 0;
     size_t packed_size = 0;
@@ -29,12 +31,13 @@ struct YuvLayout {
         return w > 0 && h > 0 && (yuv444 || (w % 2 == 0 && h % 2 == 0)) && (bits == 8 || bits == 10 || bits == 12 || bits == 16);
     }
 
-    void layout(int w, int h, int matrix, bool full, bool yuv444, int bits)
+    void layout(int w, int h, int matrix, bool full, bool yuv444, int bits, int ratio)
     {
         width = w;
         height = h;
         half = !yuv444;
         depth = bits;
+        shrink = ratio;
         const int size = bits > 8 ? 2 : 1;
         // cuda reads textures from rows of 32 bytes
         pitch = ((w * size + 63) & ~63) / size;

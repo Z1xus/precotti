@@ -143,13 +143,15 @@ public:
             return cuda_launch(
                 kernel, { ((w << spec.shift) + wide - 1) / wide, ((h << spec.shift) + high - 1) / high, 1 }, { 32, 8, 1 }, &args, 0, stream);
         };
-        if (spec.kind == Spec::FINISH) {
-            Finish args = { *scene, tiles, spec.motion };
-            return launch(kernels.finishes[{ spec.moved, spec.sums_mask }], &args, 256, 16);
+        if (spec.kind == Spec::SPREAD || scene->shrink > 1) {
+            Spread args = { { }, tiles };
+            std::copy_n(scene->write[spec.moved], PLANES, args.surfaces);
+            const int error = launch(kernels.spread, &args, 32, 8);
+            if (error || spec.kind == Spec::SPREAD)
+                return error;
         }
-        Spread args = { { }, tiles };
-        std::copy_n(scene->write[spec.moved], PLANES, args.surfaces);
-        return launch(kernels.spread, &args, 32, 8);
+        Finish args = { *scene, tiles, spec.motion };
+        return launch(kernels.finishes[{ spec.moved, spec.sums_mask }], &args, 256 / scene->shrink, 16 / scene->shrink);
     }
 
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override

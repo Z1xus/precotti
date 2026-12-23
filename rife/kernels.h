@@ -10,13 +10,14 @@ enum { FLOW, MASK, EXTRA0, EXTRA1, PLANES };
 // what the kernels read of a frame and write for it
 struct Scene {
     unsigned long long luma[2], chroma[2], features[2];
-    unsigned long long read[max_blocks][PLANES], write[max_blocks][PLANES];
+    // the last block comes after those that moved the pictures, when the picture is larger than the net
+    unsigned long long read[max_blocks + 1][PLANES], write[max_blocks + 1][PLANES];
     Color color;
     float time;
     void* yuv;
     // like a YuvLayout
     int width, height, half, depth, pitch, rows;
-    float unit;
+    float shrink, unit;
 };
 
 // the blocks that moved the pictures before, with the pixels of the picture in a pixel of each

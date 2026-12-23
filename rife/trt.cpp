@@ -225,7 +225,7 @@ struct Frame {
 struct Slot {
     IExecutionContext* pair = nullptr;
     IExecutionContext* frame = nullptr;
-    Texture blocks[max_blocks][PLANES];
+    Texture blocks[max_blocks + 1][PLANES];
     void* memory = nullptr;
     cudaStream_t stream = nullptr;
     cudaEvent_t done = nullptr;
@@ -463,11 +463,11 @@ struct Rife : YuvLayout {
     }
 
     // a rife that ran before keeps its engines, and its slots when the size is the same
-    bool prepare(int w, int h, int matrix, bool full, bool yuv444, int bits)
+    bool prepare(int w, int h, int matrix, bool full, bool yuv444, int bits, int ratio)
     {
         forget();
-        const bool same = w == width && h == height && half == !yuv444 && bits == depth;
-        layout(w, h, matrix, full, yuv444, bits);
+        const bool same = w == width && h == height && half == !yuv444 && bits == depth && ratio == shrink;
+        layout(w, h, matrix, full, yuv444, bits, ratio);
         held.clear();
         if (!slots.empty() && same)
             return true;
@@ -478,8 +478,9 @@ struct Rife : YuvLayout {
         padding = name.find("rife-v4.25-lite") != std::string::npos                                        ? 128
             : name.find("rife-v4.25") != std::string::npos || name.find("rife-v4.26") != std::string::npos ? 64
                                                                                                            : 32;
-        wide = (w + padding - 1) / padding * padding;
-        high = (h + padding - 1) / padding * padding;
+        const int step = padding * shrink;
+        wide = (w + step - 1) / step * padding;
+        high = (h + step - 1) / step * padding;
 
         if (!loaded) {
             try {
@@ -502,6 +503,7 @@ struct Rife : YuvLayout {
         const float split = plan.cached[0] >= 0 ? 0.1f : 0.f;
         try {
             Sizes sizes;
+            sizes.spreads_last = shrink > 1;
             lower_pair(sizes);
             spreads = sizes.spreads;
         } catch (const std::runtime_error& error) {
@@ -565,6 +567,7 @@ struct Rife : YuvLayout {
         scene.depth = depth;
         scene.pitch = pitch;
         scene.rows = rows;
+        scene.shrink = (float)shrink;
         scene.unit = unit;
         return scene;
     }
@@ -642,7 +645,7 @@ struct Rife : YuvLayout {
             scene.chroma[side] = frames[side]->chroma.texture;
             scene.features[side] = frames[side]->features.texture;
         }
-        for (int block = 0; block < max_blocks; block++) {
+        for (int block = 0; block <= max_blocks; block++) {
             for (int plane = 0; plane < PLANES; plane++) {
                 scene.read[block][plane] = slot.blocks[block][plane].texture;
                 scene.write[block][plane] = slot.blocks[block][plane].surface;
@@ -813,7 +816,8 @@ EXPORT void* rife_create(const char* models)
     return rife_create_on(models, nullptr, 0);
 }
 
-EXPORT int rife_prepare_depth(void* rife, int width, int height, int matrix, int full, int yuv444, int bits, void (*report)(void*, float), void* user)
+EXPORT int rife_prepare_half_size(
+    void* rife, int width, int height, int matrix, int full, int yuv444, int bits, int half_size, void (*report)(void*, float), void* user)
 {
     if (!YuvLayout::valid(width, height, yuv444, bits)) {
         fail("unsupported frame format");
@@ -831,12 +835,17 @@ EXPORT int rife_prepare_depth(void* rife, int width, int height, int matrix, int
                     return 0;
                 engine.monitor.report = report;
                 engine.monitor.user = user;
-                const bool ready = engine.prepare(width, height, matrix, full, yuv444, bits);
+                const bool ready = engine.prepare(width, height, matrix, full, yuv444, bits, half_size ? 2 : 1);
                 engine.monitor.report = nullptr;
                 return ready ? (int)engine.slots.size() : 0;
             },
             0);
     });
+}
+
+EXPORT int rife_prepare_depth(void* rife, int width, int height, int matrix, int full, int yuv444, int bits, void (*report)(void*, float), void* user)
+{
+    return rife_prepare_half_size(rife, width, height, matrix, full, yuv444, bits, 0, report, user);
 }
 
 // thread safe

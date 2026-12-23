@@ -41,6 +41,8 @@ struct Kernel {
 struct Backend {
     // the side of the kernels that unfold, a tile lies around the pixel of its input with 2 and on it with 3
     int unfolded_side = 2;
+    // the last block also goes to a texture, for a picture that is larger than the net
+    bool spreads_last = false;
 
     virtual ~Backend() = default;
     virtual Leaf convolution(const Leaf& input, const Kernel& kernel) = 0;
@@ -49,7 +51,7 @@ struct Backend {
     // gives the pixels of a tile of 1 << shift pixels as channels
     virtual Leaf unfold(const Leaf& input, const Kernel& kernel, int shift) = 0;
     virtual Leaf spread(const Leaf& tiles, int shift) = 0;
-    // the picture between both frames, the last block is still in tiles
+    // the picture between both frames, the last block is still in tiles unless it was spread
     virtual void finish(const Glue& glue) = 0;
 };
 
@@ -611,7 +613,7 @@ struct Lowering {
         const int channels = outputs * 4 >> (2 * shift);
         const Leaf unfolded = backend.unfold(input, { layer.name, weight, bias, inputs, outputs * 4, 1, 0, false }, shift);
         Leaf spread = { unfolded.id, channels, input.h << shift, input.w << shift };
-        if (!joined || spread.w != full.w || spread.h != full.h)
+        if (!joined || backend.spreads_last || spread.w != full.w || spread.h != full.h)
             spread = backend.spread(spread, shift);
         if (joined) {
             folded[reader] = 1;

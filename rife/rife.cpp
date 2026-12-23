@@ -359,7 +359,7 @@ struct Rife : YuvLayout {
                 heap = index;
             }
         }
-        const auto path = std::filesystem::u8path(folder) / (first ? "vulkan-4.cache" : "vulkan-4-" + std::to_string(index) + ".cache");
+        const auto path = std::filesystem::u8path(folder) / (first ? "vulkan-5.cache" : "vulkan-5-" + std::to_string(index) + ".cache");
         if (!gpu->info.bug_corrupted_online_pipeline_cache() && gpu->get_pipeline_cache()->load_cache(path.c_str()) != 0)
             pending_cache = path;
         logged[0] = '\0';
@@ -376,14 +376,15 @@ struct Rife : YuvLayout {
         return true;
     }
 
-    void prepare(int w, int h, int matrix, bool full, bool yuv444, int bits)
+    void prepare(int w, int h, int matrix, bool full, bool yuv444, int bits, int ratio)
     {
         trim();
-        layout(w, h, matrix, full, yuv444, bits);
+        layout(w, h, matrix, full, yuv444, bits, ratio);
         {
             // lowering uploads weights
             const std::lock_guard<std::mutex> hold(*queue);
-            graph.lower(*this, (w + padding - 1) / padding * padding, (h + padding - 1) / padding * padding);
+            const int step = padding * shrink;
+            graph.lower(*this, (w + step - 1) / step * padding, (h + step - 1) / step * padding);
             if (!pending_cache.empty()) {
                 gpu->get_pipeline_cache()->save_cache(pending_cache.c_str());
                 pending_cache.clear();
@@ -791,7 +792,8 @@ EXPORT void rife_shutdown()
 }
 
 // the model is lowered for the size of the picture
-EXPORT int rife_prepare_depth(void* rife, int width, int height, int matrix, int full, int yuv444, int bits, void (*)(void*, float), void*)
+EXPORT int rife_prepare_half_size(
+    void* rife, int width, int height, int matrix, int full, int yuv444, int bits, int half_size, void (*)(void*, float), void*)
 {
     return guard(
         [&] {
@@ -803,7 +805,7 @@ EXPORT int rife_prepare_depth(void* rife, int width, int height, int matrix, int
             auto init = [&](Rife& engine) {
                 return guard(
                     [&] {
-                        engine.prepare(width, height, matrix, full, yuv444, bits);
+                        engine.prepare(width, height, matrix, full, yuv444, bits, half_size ? 2 : 1);
                         return 2;
                     },
                     0);
@@ -825,6 +827,11 @@ EXPORT int rife_prepare_depth(void* rife, int width, int height, int matrix, int
             return 1;
         },
         1);
+}
+
+EXPORT int rife_prepare_depth(void* rife, int width, int height, int matrix, int full, int yuv444, int bits, void (*report)(void*, float), void* user)
+{
+    return rife_prepare_half_size(rife, width, height, matrix, full, yuv444, bits, 0, report, user);
 }
 
 EXPORT int rife_prepare(void* rife, int width, int height, int bt601, int full, int yuv444, void (*report)(void*, float), void* user)

@@ -19,6 +19,7 @@ layout(push_constant) uniform parameter
 
 vec3 color(sampler2D luma, sampler2D chroma, vec2 at)
 {
+    at *= SHRINK;
     float y = textureLod(luma, at, 0.0).r * p.luma_scale + p.luma_bias;
     vec2 uv = textureLod(chroma, at * p.chroma_step, 0.0).rg * p.chroma_scale + p.chroma_bias;
     return clamp(vec3(y + p.r_v * uv.y, y + p.g_u * uv.x + p.g_v * uv.y, y + p.b_u * uv.x), 0.0, 1.0);

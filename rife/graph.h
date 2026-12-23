@@ -127,8 +127,9 @@ public:
         if (layout.packed_size > gpu->info.physicalDeviceProperties().limits.maxStorageBufferRange)
             throw std::runtime_error("the output exceeds the gpu buffer limit");
 
-        const bool same = wide == width && high == height && layout.half == yuv.half && layout.depth == yuv.depth;
+        const bool same = wide == width && high == height && layout.half == yuv.half && layout.depth == yuv.depth && layout.shrink == yuv.shrink;
         yuv = layout;
+        spreads_last = yuv.shrink > 1;
         if (same)
             return;
         clear();
@@ -199,6 +200,7 @@ public:
         source.define("FEATURES", !glue.features.empty());
         source.define("FLOWS", glue.blocks.size());
         source.define("SCALE", std::to_string(glue.scale) + ".0");
+        source.define("SHRINK", yuv.shrink);
         // an input that is smaller than the picture takes the mean of the 4 pixels around its center
         source.define("SAMPLES", !glue.blocks.empty() && glue.scale > 1 ? 4 : 1);
         source.define("EXTRAS", last.c > 5 ? glue.pictures[0].w / last.w : 0);
@@ -244,7 +246,9 @@ public:
     void finish(const Glue& glue) override
     {
         const int bits = yuv.depth > 8 ? 16 : 8;
-        Source source(glue, glue.blocks.size() - 1, false);
+        Source source(glue, glue.blocks.size() - !spreads_last, false);
+        source.define("TILED", !spreads_last);
+        source.define("SHRINK", yuv.shrink);
         source.define("OUTPUT", source.textures.size());
         source.define("BITS", bits);
         source.define("HALF", yuv.half);
@@ -253,7 +257,7 @@ public:
         Step step = { Step::FINISH };
         step.shader = shader(source.text, false);
         step.textures = source.textures;
-        step.input = glue.blocks.back().id;
+        step.input = spreads_last ? -1 : glue.blocks.back().id;
         step.channels = 3;
         current->output = emit(step).id;
     }

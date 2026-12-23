@@ -97,6 +97,7 @@ template <int MOVED, bool SUMS> __device__ float mask_at(const Scene& scene, con
 __device__ f4 rgb_at(const Scene& scene, int side, f2 at)
 {
     const Color& c = scene.color;
+    at *= scene.shrink;
     const float y = sample(scene.luma[side], at).x * c.luma_scale + c.luma_bias;
     const f2 uv = sample(scene.chroma[side], at * c.chroma_step).xy * c.chroma_scale + c.chroma_bias;
     return { unit(y + c.r_v * uv.y), unit(y + c.g_u * uv.x + c.g_v * uv.y), unit(y + c.b_u * uv.x), 0 };
@@ -252,8 +253,8 @@ template <int COUNT> __device__ void write(const Scene& scene, int at, const flo
         write<byte, COUNT>((byte*)scene.yuv + at, values);
 }
 
-// a thread makes 8x2 pixels, the last block is still in tiles
-template <int MOVED, bool SUMS, int HALF> __device__ void finished(const Finish& p, int left, int top)
+// a thread makes 8x2 pixels, the last block is still in tiles when the picture has the size of the net
+template <int MOVED, bool SUMS, int HALF, bool TILED> __device__ void finished(const Finish& p, int left, int top)
 {
     const Scene& scene = p.scene;
     constexpr int STEP = 1 << HALF, WIDE = 8 / STEP, HIGH = 2 / STEP;
@@ -265,11 +266,19 @@ template <int MOVED, bool SUMS, int HALF> __device__ void finished(const Finish&
 #pragma unroll
         for (int x = 0; x < 8; x++) {
             const f2 at = { left + x + .5f, top + y + .5f };
-            const half* tile = tile_at(p.tiles, left + x, top + y);
-            const int pixel = (top + y & 3) * 4 + (x & 3);
-            const f4 moved = flow_at<MOVED>(scene, p.motion, at) + unpack(*(const v2*)(tile + tile_place(0, pixel, 16)));
-            const float first
-                = sigmoid((SUMS ? mask_at<MOVED, true>(scene, p.motion, at) : 0) + to_float(tile[tile_place(4, pixel, 16)]));
+            const f2 from = TILED ? at : at / scene.shrink;
+            f4 moved = flow_at<MOVED>(scene, p.motion, from);
+            float mask = SUMS ? mask_at<MOVED, true>(scene, p.motion, from) : 0;
+            if (TILED) {
+                const half* tile = tile_at(p.tiles, left + x, top + y);
+                const int pixel = (top + y & 3) * 4 + (x & 3);
+                moved += unpack(*(const v2*)(tile + tile_place(0, pixel, 16)));
+                mask += to_float(tile[tile_place(4, pixel, 16)]);
+            } else {
+                moved = (moved + sample(scene.read[MOVED][FLOW], from)) * scene.shrink;
+                mask += sample(scene.read[MOVED][MASK], from).x;
+            }
+            const float first = sigmoid(mask);
             const float a = sample(scene.luma[0], at + moved.xy).x, b = sample(scene.luma[1], at + moved.zw).x;
             luma[x] = (b + (a - b) * first) * scene.unit;
             flow[y / STEP][x / STEP] += moved;
@@ -330,9 +339,13 @@ extern "C" __global__ void spread(Spread p)
         const int x = thread_x() * 8, y = thread_y() * 2;               \
         if (x >= p.scene.width || y >= p.scene.height)                  \
             return;                                                     \
-        if (p.scene.half)                                               \
-            finished<MOVED, SUMS, 1>(p, x, y);                          \
+        if (p.scene.shrink > 1 && p.scene.half)                         \
+            finished<MOVED, SUMS, 1, false>(p, x, y);                   \
+        else if (p.scene.shrink > 1)                                    \
+            finished<MOVED, SUMS, 0, false>(p, x, y);                   \
+        else if (p.scene.half)                                          \
+            finished<MOVED, SUMS, 1, true>(p, x, y);                    \
         else                                                            \
-            finished<MOVED, SUMS, 0>(p, x, y);                          \
+            finished<MOVED, SUMS, 0, true>(p, x, y);                    \
     }
 FINISHES(FINISH)

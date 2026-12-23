@@ -1,5 +1,7 @@
+#if TILED
 layout(binding = OUTPUT) readonly buffer Tiles { sfpvec2 tiles[]; };
-layout(binding = OUTPUT + 1) writeonly buffer Yuv { uint yuv[]; };
+#endif
+layout(binding = OUTPUT + TILED) writeonly buffer Yuv { uint yuv[]; };
 layout(push_constant) uniform parameter
 {
     int pitch;
@@ -46,6 +48,7 @@ void main()
         for (int x = 0; x < WIDTH; x += 2)
         {
             int column = origin.x + x;
+#if TILED
             vec2 value[5];
             [[unroll]]
             for (int c = 0; c < 5; c++)
@@ -53,12 +56,18 @@ void main()
                 uint channel = uint(c * 16 + (row & 3) * 4 + (column & 3));
                 value[c] = vec2(buffer_ld2(tiles, (((channel / PACK) * p.cstep + ((row + 2) >> 2) * p.pitch + ((column + 2) >> 2) + PACK / 16) * PACK + channel % PACK) / 2));
             }
+#endif
             [[unroll]]
             for (int i = 0; i < 2; i++)
             {
                 vec2 at = vec2(column + i, row) + 0.5;
+#if TILED
                 vec4 moved = flow_at(at) + vec4(value[0][i], value[1][i], value[2][i], value[3][i]);
                 float share = sigmoid(mask_at(at) + value[4][i]);
+#else
+                vec4 moved = flow_at(at / SHRINK) * SHRINK;
+                float share = sigmoid(mask_at(at / SHRINK));
+#endif
                 float luma = mix(textureLod(luma1, at + moved.zw, 0.0).r, textureLod(luma0, at + moved.xy, 0.0).r, share);
                 words[(x + i) / SPAN] |= packed(luma, x + i);
                 flow[(x + i) / STEP] += moved / (STEP * STEP);
