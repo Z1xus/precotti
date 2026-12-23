@@ -385,13 +385,15 @@ template <int C> __device__ void joined(const Compose& p, const unsigned* weight
     asm volatile("bar.sync 0;" ::: "memory");
     float sum[M / 8][4] = { };
     const int row = lane / 4, col = lane % 4;
+    // clang 16 takes tile[i][col] for a global address
+    const unsigned* words = (const unsigned*)tile;
 
 #pragma unroll
     for (int t = 0; t < 9; t++) {
         const int base = (2 * warp + t / 3) * 33 + 2 * row + t % 3;
 #pragma unroll
         for (int g = 0; g < groups; g++) {
-            const unsigned a = tile[g * patch<C> + base][col], b = tile[g * patch<C> + base + 16][col];
+            const unsigned a = words[(g * patch<C> + base) * 4 + col], b = words[(g * patch<C> + base + 16) * 4 + col];
 #pragma unroll
             for (int o = 0; o < M / 8; o++) {
                 const unsigned f = weight[((t * groups + g) * M + o * 8 + row) * 4 + col];
