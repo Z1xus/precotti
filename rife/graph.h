@@ -155,10 +155,11 @@ public:
     }
 
     Leaf convolution(const std::string&, const Leaf& input, const std::vector<float>& weight, const std::vector<float>& bias, int outputs,
-        int stride, float slope, bool activated, int kernel) override
+        int stride, float slope, bool activated, int shift) override
     {
         Step step;
         step.inputs = { input.id };
+        const int kernel = shift ? unfolded_side : 3;
         const int h = stride == 2 ? (input.h - 1) / 2 + 1 : input.h, w = stride == 2 ? (input.w - 1) / 2 + 1 : input.w;
         if (kernel == 3 && activated && input.c % 4 == 0 && input.c >= 8 && input.c <= 96 && outputs % 16 == 0 && outputs <= 96 && w >= 64
             && !matrix.empty()) {

@@ -61,7 +61,7 @@ public:
     }
     const char* getPluginVersion() const noexcept override
     {
-        return "3";
+        return "4";
     }
     const char* getPluginNamespace() const noexcept override
     {
@@ -82,14 +82,7 @@ public:
     int32_t getOutputShapes(
         const DimsExprs* inputs, int32_t, const DimsExprs*, int32_t, DimsExprs* outputs, int32_t, IExprBuilder& builder) noexcept override
     {
-        bool shifted = false;
-        for (const Part& part : parts) {
-            for (const Src& src : part.s)
-                shifted |= src.input == 0 && src.shift != 0;
-        }
         const auto scaled = [&](const IDimensionExpr* from, int size, int reference) {
-            if (shifted)
-                from = builder.operation(DimensionOperation::kSUB, *from, *builder.constant(1));
             return builder.operation(DimensionOperation::kFLOOR_DIV, *builder.operation(DimensionOperation::kPROD, *from, *builder.constant(size)),
                 *builder.constant(reference));
         };
@@ -288,7 +281,7 @@ struct GlueCreator : IPluginCreatorV3One {
     }
     const char* getPluginVersion() const noexcept override
     {
-        return "3";
+        return "4";
     }
     const char* getPluginNamespace() const noexcept override
     {

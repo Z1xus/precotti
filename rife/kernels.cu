@@ -96,8 +96,7 @@ __device__ At locate(const Bind& t, const Src& s, int x, int y)
 {
     const int mask = s.shuffle - 1;
     const int q = (s.c0 * s.shuffle + (y & mask)) * s.shuffle + (x & mask);
-    const int offset = s.shuffle / 2;
-    const int pixel = (((y + offset) >> s.shift) * t.w + ((x + offset) >> s.shift)) * t.ps;
+    const int pixel = ((y >> s.shift) * t.w + (x >> s.shift)) * t.ps;
     return { pixel, q, s.shuffle * s.shuffle, t.cs, s.shift != 0 && t.channels == feature_channels };
 }
 
@@ -322,12 +321,12 @@ template <int N> __device__ void sample_image(const Bind& image, float sx, float
 
 __device__ void features(const Bind& b, int x, int y, float* values)
 {
-    const Tap tx = pick(x, 0.5f, (b.w - 1) * 4), ty = pick(y, 0.5f, (b.h - 1) * 4);
+    const Tap tx = pick(x, 0.5f, b.w * 4), ty = pick(y, 0.5f, b.h * 4);
 #pragma unroll
     for (int j = 0; j < 4; j++) {
         const int px = j & 1 ? tx.b : tx.a, py = j & 2 ? ty.b : ty.a;
         const int pos = (py & 3) * 4 + (px & 3);
-        const half* data = (const half*)b.data + (((py + 2) >> 2) * b.w + ((px + 2) >> 2)) * b.ps;
+        const half* data = (const half*)b.data + ((py >> 2) * b.w + (px >> 2)) * b.ps;
         const float k = (j & 1 ? tx.f : 1.f - tx.f) * (j & 2 ? ty.f : 1.f - ty.f);
         values[0] += k * to_float(data[(64 + pos) * b.cs]);
         const half* v = data + (feature_start + pos * 8) * b.cs;
@@ -431,14 +430,14 @@ extern "C" __global__ void join_features(Compose p, const unsigned* weights, flo
 
 __device__ void pyramid(const Bind& b, int scale, int x, int y, float* value)
 {
-    const Tap tx = pick(x, 0.5f, (b.w - 1) * 4), ty = pick(y, 0.5f, (b.h - 1) * 4);
+    const Tap tx = pick(x, 0.5f, b.w * 4), ty = pick(y, 0.5f, b.h * 4);
     v4 taps[4];
     float mask[4];
 #pragma unroll
     for (int j = 0; j < 4; j++) {
         const int px = j & 1 ? tx.b : tx.a, py = j & 2 ? ty.b : ty.a;
         const int phase = (py & 3) * 4 + (px & 3);
-        const half* data = (const half*)b.data + (((py + 2) >> 2) * b.w + ((px + 2) >> 2)) * b.ps;
+        const half* data = (const half*)b.data + ((py >> 2) * b.w + (px >> 2)) * b.ps;
         mask[j] = to_float(data[64 + phase]);
         taps[j] = *(const v4*)(data + feature_start + phase * 8);
     }
@@ -593,7 +592,7 @@ __device__ void add_all(const Bind& t, const Src& s, float k, int x, int y, int 
 
 __device__ int phase(const Bind& b, int x, int y)
 {
-    return ((y & 3) * 4 + (x & 3)) * b.cs + (((y + 2) >> 2) * b.w + ((x + 2) >> 2)) * b.ps;
+    return ((y & 3) * 4 + (x & 3)) * b.cs + ((y >> 2) * b.w + (x >> 2)) * b.ps;
 }
 
 extern "C" __global__ void finish(Compose p)

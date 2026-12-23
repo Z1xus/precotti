@@ -26,6 +26,7 @@ struct Network : Backend {
     explicit Network(INetworkDefinition& net)
         : net(net)
     {
+        unfolded_side = 3;
     }
 
     template <class T>
@@ -59,9 +60,9 @@ struct Network : Backend {
     }
 
     Leaf convolution(const std::string& name, const Leaf& input, const std::vector<float>& weight, const std::vector<float>& bias, int outputs,
-        int stride, float slope, bool activated, int kernel) override
+        int stride, float slope, bool activated, int shift) override
     {
-        if (input.id == warped && kernel == 3 && stride == 2 && activated && outputs == (input.c == 28 ? 16 : 32)) {
+        if (input.id == warped && stride == 2 && activated && outputs == (input.c == 28 ? 16 : 32)) {
             warped = -1;
             const int groups = (input.c + 7) / 8;
             std::vector<float> packed(9 * groups * outputs * 8, 0.f);
@@ -77,9 +78,8 @@ struct Network : Backend {
             layer->setName(name.c_str());
             return wrap(layer->getOutput(0), outputs, input.h / 2, input.w / 2);
         }
-        const bool pack = kernel == 2 && outputs == feature_channels;
-        IConvolutionLayer* conv
-            = check(net.addConvolutionNd(*tensors[input.id], outputs, DimsHW(kernel, kernel), half(weight, pack), half(bias, pack)));
+        const bool pack = shift != 0 && outputs == feature_channels;
+        IConvolutionLayer* conv = check(net.addConvolutionNd(*tensors[input.id], outputs, DimsHW(3, 3), half(weight, pack), half(bias, pack)));
         conv->setPaddingNd(DimsHW(1, 1));
         conv->setStrideNd(DimsHW(stride, stride));
         conv->setName(name.c_str());
@@ -376,7 +376,7 @@ struct Rife : YuvLayout {
         if (!loaded) {
             try {
                 model = read_model(folder);
-                engines = "graph3-" + std::to_string(model.hash) + "-";
+                engines = "graph4-" + std::to_string(model.hash) + "-";
                 plan = plan_of(model);
             } catch (const std::exception& error) {
                 fail(error.what());

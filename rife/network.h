@@ -43,9 +43,11 @@ inline bool fuse_warp(const std::vector<Leaf>& inputs, const std::vector<Part>& 
 }
 
 struct Backend {
+    // the side of the convolutions that replace the deconvolutions, 2 or 3
+    int unfolded_side = 2;
     virtual ~Backend() = default;
     virtual Leaf convolution(const std::string& name, const Leaf& input, const std::vector<float>& weight, const std::vector<float>& bias,
-        int outputs, int stride, float slope, bool activated, int kernel = 3) = 0;
+        int outputs, int stride, float slope, bool activated, int shift = 0) = 0;
     // one step that writes the parts into a new tensor
     virtual Leaf compose(const std::vector<Leaf>& inputs, const std::vector<Part>& parts, bool timed, int channels, int w, int h) = 0;
 };
@@ -628,24 +630,27 @@ struct Lowering {
             const int c = p / 4, dy = p % 4 / 2, dx = p % 2;
             return c * 16 + (py * 2 + dy) * 4 + px * 2 + dx;
         };
-        std::vector<float> weight((size_t)outputs * 4 * inputs * 4), bias(outputs * 4, 0.f);
+        const int side = backend.unfolded_side, turn = side == 3 ? 1 : -1;
+        std::vector<float> weight((size_t)outputs * 4 * inputs * side * side, 0.f), bias(outputs * 4, 0.f);
         for (int p = 0; p < outputs; p++) {
             for (int py = 0; py < 2; py++) {
                 for (int px = 0; px < 2; px++) {
                     const int o = spot(p, py, px);
                     bias[o] = layer.bias.empty() ? 0.f : layer.bias[p];
                     for (int q = 0; q < inputs; q++) {
-                        for (int ty = 0; ty < 2; ty++) {
-                            for (int tx = 0; tx < 2; tx++) {
-                                const int ky = 3 - py - 2 * ty, kx = 3 - px - 2 * tx;
-                                weight[(((size_t)o * inputs + q) * 2 + ty) * 2 + tx] = layer.weight[((size_t)p * inputs + q) * 16 + ky * 4 + kx];
+                        for (int ty = 0; ty < side; ty++) {
+                            for (int tx = 0; tx < side; tx++) {
+                                const int ky = 3 + turn * py - 2 * ty, kx = 3 + turn * px - 2 * tx;
+                                if (ky >= 0 && ky < 4 && kx >= 0 && kx < 4)
+                                    weight[(((size_t)o * inputs + q) * side + ty) * side + tx]
+                                        = layer.weight[((size_t)p * inputs + q) * 16 + ky * 4 + kx];
                             }
                         }
                     }
                 }
             }
         }
-        const Leaf leaf = backend.convolution(layer.name, input, weight, bias, outputs * 4, 1, 0, false, 2);
+        const Leaf leaf = backend.convolution(layer.name, input, weight, bias, outputs * 4, 1, 0, false, shift);
         const int channels = outputs * 4 >> (2 * shift);
         if (joined) {
             folded[reader] = 1;
