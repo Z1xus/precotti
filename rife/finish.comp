@@ -1,0 +1,83 @@
+layout(binding = OUTPUT) readonly buffer Tiles { sfpvec2 tiles[]; };
+layout(binding = OUTPUT + 1) writeonly buffer Yuv { uint yuv[]; };
+layout(push_constant) uniform parameter
+{
+    int pitch;
+    int cstep;
+    int line;
+    int u;
+    int v;
+    float unit;
+} p;
+
+// the samples in a word, and the pixels of the picture for a sample of chroma
+const int SPAN = 32 / BITS, STEP = 1 << HALF, WIDTH = SPAN * STEP;
+
+float sigmoid(float x)
+{
+    return 1.0 / (1.0 + exp(-x));
+}
+
+uint packed(float value, int at)
+{
+    return uint(value * p.unit + 0.5) << (at % SPAN * BITS);
+}
+
+void main()
+{
+    ivec2 block = ivec2(gl_GlobalInvocationID.xy), origin = block * ivec2(WIDTH, STEP);
+    vec4 flow[SPAN];
+    float weight[SPAN];
+    [[unroll]]
+    for (int i = 0; i < SPAN; i++)
+    {
+        flow[i] = vec4(0.0);
+        weight[i] = 0.0;
+    }
+    [[unroll]]
+    for (int y = 0; y < STEP; y++)
+    {
+        uint words[STEP];
+        [[unroll]]
+        for (int i = 0; i < STEP; i++)
+            words[i] = 0;
+        int row = origin.y + y;
+        [[unroll]]
+        for (int x = 0; x < WIDTH; x += 2)
+        {
+            int column = origin.x + x;
+            vec2 value[5];
+            [[unroll]]
+            for (int c = 0; c < 5; c++)
+            {
+                uint channel = uint(c * 16 + (row & 3) * 4 + (column & 3));
+                value[c] = vec2(buffer_ld2(tiles, (((channel / PACK) * p.cstep + ((row + 2) >> 2) * p.pitch + ((column + 2) >> 2) + PACK / 16) * PACK + channel % PACK) / 2));
+            }
+            [[unroll]]
+            for (int i = 0; i < 2; i++)
+            {
+                vec2 at = vec2(column + i, row) + 0.5;
+                vec4 moved = flow_at(at) + vec4(value[0][i], value[1][i], value[2][i], value[3][i]);
+                float share = sigmoid(mask_at(at) + value[4][i]);
+                float luma = mix(textureLod(luma1, at + moved.zw, 0.0).r, textureLod(luma0, at + moved.xy, 0.0).r, share);
+                words[(x + i) / SPAN] |= packed(luma, x + i);
+                flow[(x + i) / STEP] += moved / (STEP * STEP);
+                weight[(x + i) / STEP] += share / (STEP * STEP);
+            }
+        }
+        [[unroll]]
+        for (int i = 0; i < STEP; i++)
+            yuv[row * p.line + block.x * STEP + i] = words[i];
+    }
+    uvec2 chroma = uvec2(0);
+    [[unroll]]
+    for (int i = 0; i < SPAN; i++)
+    {
+        vec2 at = vec2(block.x * SPAN + i, block.y) + 0.5;
+        vec2 pair = mix(textureLod(chroma1, at + flow[i].zw / STEP, 0.0).rg, textureLod(chroma0, at + flow[i].xy / STEP, 0.0).rg, weight[i]);
+        chroma |= uvec2(packed(pair.x, i), packed(pair.y, i));
+    }
+    int at = block.y * (p.line >> HALF) + block.x;
+    yuv[p.u + at] = chroma.x;
+    yuv[p.v + at] = chroma.y;
+}

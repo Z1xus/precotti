@@ -6,10 +6,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -23,9 +25,6 @@
 #include "net.h"
 #include "pipelinecache.h"
 #include "yuv.h"
-
-#include "yuv_in.comp.hex.h"
-#include "yuv_out.comp.hex.h"
 
 #if _WIN32
 #include <windows.h>
@@ -48,10 +47,15 @@ struct Watched : Base {
 
     ncnn::VkBufferMemory* fastMalloc(size_t size) override
     {
+        if (size > this->vkdev->info.physicalDeviceProperties().limits.maxStorageBufferRange)
+            return nullptr;
         ncnn::VkBufferMemory* ptr = Base::fastMalloc(size);
         if (!ptr)
             lost = true;
         else {
+            // the last shader can still read what the block held before
+            ptr->access_flags = VK_ACCESS_SHADER_WRITE_BIT;
+            ptr->stage_flags = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
             live += ptr->capacity;
             peak = std::max(peak.load(), live);
         }
@@ -68,8 +72,13 @@ struct Watched : Base {
 // what one frame in work owns
 struct Slot {
     Watched<ncnn::VkBlobAllocator> blobs;
+    // the blocks of the net, by tensor
+    std::map<int, std::vector<std::unique_ptr<Texture>>> textures;
+    std::atomic<size_t> textures_size { 0 };
+    std::optional<Download> download;
+    // the images of the frame, until ncnn has let go of them
+    std::deque<ncnn::VkImageMemory> images;
     ncnn::VkCompute cmd;
-    std::unique_ptr<Exchange> uploads[2], download;
 
     explicit Slot(const ncnn::VulkanDevice* gpu)
         : blobs(gpu)
@@ -77,11 +86,15 @@ struct Slot {
     {
     }
 
-    Exchange& exchange(std::unique_ptr<Exchange>& kept, const ncnn::VulkanDevice* gpu, int size, Exchange::Way way)
+    size_t size() const
     {
-        if (!kept)
-            kept = std::make_unique<Exchange>(gpu, size, way);
-        return *kept;
+        return blobs.peak + textures_size;
+    }
+
+    ncnn::VkImageMat image(const Texture& texture, bool written)
+    {
+        images.push_back(texture.state(written));
+        return ncnn::VkImageMat(texture.w, texture.h, &images.back(), (size_t)4u, 1, nullptr);
     }
 };
 
@@ -169,9 +182,18 @@ std::vector<int> ranked()
 
 struct Held {
     int id = 0;
-    // the picture of the frame, and after it the features
-    ncnn::VkMat mat;
+    Upload upload;
+    std::optional<Texture> features;
     bool ready = false, failed = false;
+
+    Held(const ncnn::VulkanDevice* gpu, const YuvLayout& layout, const Graph& graph)
+        : upload(gpu, layout)
+    {
+        if (graph.has_features()) {
+            const Leaf& made = graph.frame.spreads[0];
+            features.emplace(gpu, made.w, made.h, Graph::formats(made)[0], Texture::SHADER);
+        }
+    }
 };
 
 struct Rife : YuvLayout {
@@ -189,14 +211,11 @@ struct Rife : YuvLayout {
     std::vector<Slot*> idle;
     uint32_t heap = 0;
     std::atomic<bool> dead { false };
-    ncnn::Pipeline* in = nullptr;
-    ncnn::Pipeline* out = nullptr;
     int padding = 32;
-    // guards the frames and their allocator
+    // guards the frames
     std::mutex cache;
     std::condition_variable settled;
     std::vector<std::shared_ptr<Held>> held;
-    ncnn::VkAllocator* kept = nullptr;
 
     struct Turn {
         Rife& rife;
@@ -212,14 +231,6 @@ struct Rife : YuvLayout {
 
         ~Turn() { rife.leave(slot, alone); }
     };
-
-    ~Rife()
-    {
-        held.clear();
-        delete kept;
-        delete in;
-        delete out;
-    }
 
     size_t available() const
     {
@@ -238,7 +249,7 @@ struct Rife : YuvLayout {
     {
         size_t bytes = 0;
         for (const auto& slot : slots)
-            bytes += slot->blobs.peak;
+            bytes += slot->size();
         return bytes;
     }
 
@@ -253,16 +264,16 @@ struct Rife : YuvLayout {
                 return true;
             size_t most = 0, own = 0;
             for (const auto& slot : slots)
-                most = std::max(most, slot->blobs.peak.load());
+                most = std::max(most, slot->size());
             for (const Slot* slot : idle)
-                own = std::max(own, slot->blobs.peak.load());
+                own = std::max(own, slot->size());
             return available() >= most - own;
         });
         if (idle.empty()) {
             slots.push_back(std::make_unique<Slot>(gpu));
             idle.push_back(slots.back().get());
         }
-        const auto best = std::max_element(idle.begin(), idle.end(), [](const Slot* a, const Slot* b) { return a->blobs.peak < b->blobs.peak; });
+        const auto best = std::max_element(idle.begin(), idle.end(), [](const Slot* a, const Slot* b) { return a->size() < b->size(); });
         Slot* slot = *best;
         idle.erase(best);
         slot->blobs.lost = false;
@@ -273,7 +284,9 @@ struct Rife : YuvLayout {
 
     void leave(Slot* slot, bool alone)
     {
-        slot->cmd.reset();
+        if (slot->cmd.reset())
+            dead = true;
+        slot->images.clear();
         {
             const std::lock_guard<std::mutex> hold(busy);
             working--;
@@ -291,24 +304,24 @@ struct Rife : YuvLayout {
             const std::lock_guard<std::mutex> hold(cache);
             held.clear();
         }
-        kept->clear();
         for (const auto& slot : slots) {
             slot->blobs.clear();
-            slot->uploads[0].reset();
-            slot->uploads[1].reset();
+            slot->textures.clear();
+            slot->textures_size = 0;
             slot->download.reset();
         }
     }
 
-    ncnn::Pipeline* pipeline(const char* data, int size, int x, int y, int z)
+    // a frame that no lane reads makes room for the next one
+    std::shared_ptr<Held> recycled()
     {
-        std::vector<uint32_t> spirv;
-        if (ncnn::compile_spirv_module(data, size, opt, spirv))
-            return nullptr;
-        ncnn::Pipeline* pipeline = new ncnn::Pipeline(gpu);
-        pipeline->set_optimal_local_size_xyz(x, y, z);
-        pipeline->create(spirv.data(), spirv.size() * 4, {});
-        return pipeline;
+        const auto found = held.size() < 4 ? held.end() : std::find_if(held.begin(), held.end(), [](const auto& frame) { return frame.use_count() == 1; });
+        if (found == held.end())
+            return std::make_shared<Held>(gpu, *this, graph);
+        const std::shared_ptr<Held> frame = *found;
+        held.erase(found);
+        frame->ready = false;
+        return frame;
     }
 
     bool load(const std::string& folder, int index, bool first)
@@ -321,6 +334,7 @@ struct Rife : YuvLayout {
         gpu = ncnn::get_gpu_device(index);
         if (!gpu)
             return false;
+        opt.vulkan_device_index = index;
         opt.use_vulkan_compute = true;
         // the shaders of the graph read halves only from fp16 storage
         opt.use_fp16_storage = opt.use_fp16_packed = gpu->info.support_fp16_storage();
@@ -345,7 +359,7 @@ struct Rife : YuvLayout {
                 heap = index;
             }
         }
-        const auto path = std::filesystem::u8path(folder) / (first ? "vulkan-3.cache" : "vulkan-3-" + std::to_string(index) + ".cache");
+        const auto path = std::filesystem::u8path(folder) / (first ? "vulkan-4.cache" : "vulkan-4-" + std::to_string(index) + ".cache");
         if (!gpu->info.bug_corrupted_online_pipeline_cache() && gpu->get_pipeline_cache()->load_cache(path.c_str()) != 0)
             pending_cache = path;
         logged[0] = '\0';
@@ -353,11 +367,6 @@ struct Rife : YuvLayout {
         padding = folder.find("rife-v4.25-lite") != std::string::npos ? 128
             : folder.find("rife-v4.25") != std::string::npos || folder.find("rife-v4.26") != std::string::npos ? 64
             : 32;
-        in = pipeline(yuv_in_comp_data, sizeof(yuv_in_comp_data), 8, 8, 1);
-        out = pipeline(yuv_out_comp_data, sizeof(yuv_out_comp_data), 64, 1, 1);
-        kept = new ncnn::VkBlobAllocator(gpu);
-        if (!in || !out)
-            return false;
         try {
             graph.load(std::filesystem::u8path(folder), gpu, opt);
         } catch (const std::runtime_error& error) {
@@ -372,9 +381,9 @@ struct Rife : YuvLayout {
         trim();
         layout(w, h, matrix, full, yuv444, bits);
         {
-            // lowering uploads weights and tables
+            // lowering uploads weights
             const std::lock_guard<std::mutex> hold(*queue);
-            graph.lower((w + padding - 1) / padding * padding, (h + padding - 1) / padding * padding);
+            graph.lower(*this, (w + padding - 1) / padding * padding, (h + padding - 1) / padding * padding);
             if (!pending_cache.empty()) {
                 gpu->get_pipeline_cache()->save_cache(pending_cache.c_str());
                 pending_cache.clear();
@@ -392,7 +401,7 @@ struct Rife : YuvLayout {
             return 1;
         }
         int code = run(first, second, time, output, false);
-        if (code == STARVED)
+        if (code == STARVED && !dead)
             code = run(first, second, time, output, true);
         if (dead)
             set_text(failure, "the gpu stopped responding");
@@ -405,58 +414,30 @@ struct Rife : YuvLayout {
 
     int run(const Picture& first, const Picture& second, float time, const Picture& output, bool alone)
     {
-        const int wide = (width + padding - 1) / padding * padding;
-        const int high = (height + padding - 1) / padding * padding;
         const Picture* pictures[2] = { &first, &second };
 
         // the turn ends last, after this frame left the allocators
         const Turn turn(*this, alone);
+        if (dead)
+            return FAILED;
         if (alone)
             trim();
         Slot& slot = *turn.slot;
         ncnn::Option options = opt;
         options.blob_vkallocator = &slot.blobs;
         options.workspace_vkallocator = &slot.blobs;
-        const size_t element = options.use_fp16_storage ? 2u : 4u;
         ncnn::VkCompute& cmd = slot.cmd;
 
         std::shared_ptr<Held> frames[2];
-        bool fresh[2] = {}, empty = false;
-        ncnn::VkMat mats[2];
-        // the tensors of the net, which hold the frames too
-        std::vector<ncnn::VkMat> tensors;
-        {
-            const std::lock_guard<std::mutex> hold(cache);
-            for (int index = 0; index < 2; index++) {
-                const auto found = std::find_if(held.begin(), held.end(), [&](const auto& frame) { return frame->id == pictures[index]->id; });
-                if (found != held.end()) {
-                    frames[index] = *found;
-                    held.erase(found);
-                } else {
-                    frames[index] = std::make_shared<Held>();
-                    frames[index]->id = pictures[index]->id;
-                    frames[index]->mat.create(wide, high, graph.channels(), element, 1, kept);
-                    empty |= frames[index]->mat.empty();
-                    fresh[index] = true;
-                }
-                held.push_back(frames[index]);
-                mats[index] = frames[index]->mat;
-            }
-            while (held.size() > 4)
-                held.erase(held.begin());
-        }
-        // the allocator holds only these frames, so free them under the lock
+        bool fresh[2] = {};
+
         const auto finish = [&](bool done) {
             const std::lock_guard<std::mutex> hold(cache);
-            tensors.clear();
             for (int index = 0; index < 2; index++) {
-                if (fresh[index]) {
-                    if (!done) {
-                        frames[index]->failed = true;
-                        held.erase(std::remove(held.begin(), held.end(), frames[index]), held.end());
-                    }
+                if (fresh[index] && !done) {
+                    frames[index]->failed = true;
+                    held.erase(std::remove(held.begin(), held.end(), frames[index]), held.end());
                 }
-                mats[index].release();
                 frames[index].reset();
             }
             settled.notify_all();
@@ -465,15 +446,23 @@ struct Rife : YuvLayout {
             finish(false);
             return code;
         };
-        if (empty)
-            return fail(STARVED);
-        const auto packed = [&](Exchange& exchange) { return ncnn::VkMat(packed_size / 4, &exchange.block, (size_t)4u, 1, &slot.blobs); };
-
-        Exchange* download = nullptr;
         try {
-            // what the first submit waits for
-            std::vector<Exchange*> uploads;
-            // ready after its convert or make call, which the first submit waits for
+            {
+                const std::lock_guard<std::mutex> hold(cache);
+                for (int index = 0; index < 2; index++) {
+                    const auto found = std::find_if(held.begin(), held.end(), [&](const auto& frame) { return frame->id == pictures[index]->id; });
+                    if (found != held.end()) {
+                        frames[index] = *found;
+                        held.erase(found);
+                    } else {
+                        frames[index] = recycled();
+                        frames[index]->id = pictures[index]->id;
+                        fresh[index] = true;
+                    }
+                    held.push_back(frames[index]);
+                }
+            }
+            std::vector<const Upload*> uploads;
             bool waited = false, gone = false;
             const auto settle = [&] {
                 std::unique_lock<std::mutex> hold(cache);
@@ -492,15 +481,22 @@ struct Rife : YuvLayout {
             const auto submit = [&](bool more) {
                 if (!std::exchange(waited, true) && (gone = settle()))
                     return 1;
+                std::vector<VkSemaphore> copied;
+                for (const Upload* upload : uploads)
+                    copied.push_back(upload->handed);
                 bool sent = true;
                 {
                     const std::lock_guard<std::mutex> hold(*queue);
-                    std::vector<VkSemaphore> copied;
-                    for (Exchange* upload : std::exchange(uploads, {})) {
+                    if (dead)
+                        return 1;
+                    for (const Upload* upload : uploads)
                         sent = sent && upload->submit();
-                        copied.push_back(upload->handed);
+                    uploads.clear();
+                    try {
+                        sent = sent && cmd.submit(copied, more ? 0 : slot.download->handed) == 0 && (more || slot.download->submit());
+                    } catch (const std::bad_alloc&) {
+                        sent = false;
                     }
-                    sent = sent && cmd.submit(copied, more ? 0 : download->handed) == 0 && (more || download->submit());
                 }
                 // the barriers of this submit also order the later ones of the other lane
                 if (sent && !more) {
@@ -509,84 +505,72 @@ struct Rife : YuvLayout {
                         frames[index]->ready |= fresh[index];
                     settled.notify_all();
                 }
-                if (!sent || cmd.wait() || !(more || download->wait())) {
+                if (!sent || cmd.wait() || (!more && !slot.download->wait()) || (more && cmd.reset())) {
+                    const std::lock_guard<std::mutex> hold(*queue);
                     dead = true;
+                    ncnn::vkDeviceWaitIdle(gpu->vkdevice());
                     return 1;
                 }
-                if (more)
-                    cmd.reset();
                 return 0;
             };
             const auto flush = [&] { return submit(true); };
             const int64_t budget = gpu->info.type() == 0 && opt.use_cooperative_matrix && opt.use_fp16_arithmetic ? 64LL << 30 : SUBMIT_MACS;
             int64_t work = 0;
-            ncnn::VkMat result;
-            try {
-                for (int index = 0; index < 2; index++) {
-                    if (!fresh[index])
-                        continue;
-                    Exchange& upload = slot.exchange(slot.uploads[index], gpu, packed_size, Exchange::TO_GPU);
-                    pack(*pictures[index], upload.bytes, true);
-                    uploads.push_back(&upload);
-                    std::vector<ncnn::vk_constant_type> constants(16);
-                    constants[15].i = depth;
-                    const int sizes[8] = { width, height, planes[1], planes[2], half, wide, high, (int)mats[index].cstep };
-                    for (int i = 0; i < 8; i++)
-                        constants[i].i = sizes[i];
-                    for (int i = 0; i < 7; i++)
-                        constants[8 + i].f = color[i];
-                    ncnn::VkMat dispatcher;
-                    dispatcher.w = wide;
-                    dispatcher.h = high;
-                    dispatcher.c = 1;
-                    cmd.record_pipeline(in, { packed(upload), mats[index] }, constants, dispatcher);
-                    if (graph.frame.steps.empty())
-                        continue;
-                    // the net sees the picture alone, and writes the features after it
-                    tensors.assign(graph.frame.tensors, ncnn::VkMat());
-                    tensors[0] = mats[index];
-                    tensors[0].c = 3;
-                    tensors[graph.frame.output] = mats[index];
-                    if (graph.run(graph.frame, tensors, 0.f, cmd, options, flush, work, budget))
-                        return fail(slot.blobs.lost || gone ? STARVED : FAILED);
+            if (!slot.download)
+                slot.download.emplace(gpu, packed_size);
+            std::vector<Tensor> tensors(graph.pair.tensors);
+            for (int index = 0; index < 2; index++) {
+                Held& frame = *frames[index];
+                if (index == 1 && frames[1] == frames[0]) {
+                    tensors[1] = tensors[0];
+                    if (graph.has_features())
+                        tensors[3] = tensors[2];
+                    break;
                 }
-                tensors.assign(graph.pair.tensors, ncnn::VkMat());
-                tensors[0] = mats[0];
-                tensors[1] = mats[1];
-                if (graph.run(graph.pair, tensors, time, cmd, options, flush, work, budget))
+                if (fresh[index]) {
+                    write(*pictures[index], frame.upload.staging.bytes);
+                    uploads.push_back(&frame.upload);
+                }
+                tensors[index].images = { slot.image(frame.upload.luma, true), slot.image(frame.upload.chroma, true) };
+                if (!graph.has_features())
+                    continue;
+                const Leaf& made = graph.frame.spreads[0];
+                tensors[2 + index].images = { slot.image(*frame.features, !fresh[index]) };
+                if (!fresh[index])
+                    continue;
+                std::vector<Tensor> parts(graph.frame.tensors);
+                parts[0] = tensors[index];
+                parts[made.id] = tensors[2 + index];
+                if (graph.run(graph.frame, parts, time, cmd, options, flush, work, budget))
                     return fail(slot.blobs.lost || gone ? STARVED : FAILED);
-                result = tensors[graph.pair.output];
-                tensors.clear();
-                download = &slot.exchange(slot.download, gpu, packed_size, Exchange::TO_CPU);
-            } catch (const Lost&) {
-                return fail(STARVED);
             }
-
-            for (int chroma = depth > 8 || !half; chroma < 2; chroma++) {
-                std::vector<ncnn::vk_constant_type> constants(17);
-                constants[16].i = depth;
-                const int sizes[8] = { width, height, (int)result.cstep, result.w, chroma, planes[1], planes[2], half };
-                for (int i = 0; i < 8; i++)
-                    constants[i].i = sizes[i];
-                constants[8].f = color[0];
-                for (int i = 0; i < 7; i++)
-                    constants[9 + i].f = color[7 + i];
-                ncnn::VkMat dispatcher;
-                const int count = chroma ? (width >> half) * (height >> half) : width * height;
-                const int per = depth > 8 ? 2 : 4;
-                const int words = (count + per - 1) / per;
-                dispatcher.w = std::min(words, 65536);
-                dispatcher.h = (words + 65535) / 65536;
-                dispatcher.c = 1;
-                cmd.record_pipeline(out, { result, packed(*download) }, constants, dispatcher);
+            for (const Leaf& made : graph.pair.spreads) {
+                auto& textures = slot.textures[made.id];
+                const std::vector<VkFormat> formats = Graph::formats(made);
+                while (textures.size() < formats.size()) {
+                    textures.push_back(std::make_unique<Texture>(gpu, made.w, made.h, formats[textures.size()], Texture::SHADER));
+                    slot.textures_size += textures.back()->size;
+                }
+                for (const auto& texture : textures)
+                    tensors[made.id].images.push_back(slot.image(*texture, false));
             }
+            tensors[graph.pair.output].buffer = ncnn::VkMat(packed_size / 4, &slot.download->block, (size_t)4u, 1, &slot.blobs);
+            if (graph.run(graph.pair, tensors, time, cmd, options, flush, work, budget))
+                return fail(slot.blobs.lost || gone ? STARVED : FAILED);
             if (submit(false))
                 return fail(gone ? STARVED : FAILED);
+        } catch (const Lost& error) {
+            if (error.result == VK_ERROR_DEVICE_LOST)
+                dead = true;
+            return fail(dead ? FAILED : STARVED);
         } catch (const std::bad_alloc&) {
-            return fail(FAILED);
+            return fail(STARVED);
+        } catch (...) {
+            finish(false);
+            throw;
         }
         finish(true);
-        pack(output, download->bytes, false);
+        read(slot.download->host.bytes, output);
         return DONE;
     }
 };
@@ -811,8 +795,10 @@ EXPORT int rife_prepare_depth(void* rife, int width, int height, int matrix, int
 {
     return guard(
         [&] {
-            if (bits != 8 && bits != 10 && bits != 12 && bits != 16)
-                return 0;
+            if (!YuvLayout::valid(width, height, yuv444, bits)) {
+                set_text(failure, "unsupported frame format");
+                return 1;
+            }
             auto& group = *(Group*)rife;
             auto init = [&](Rife& engine) {
                 return guard(

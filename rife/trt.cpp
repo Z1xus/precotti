@@ -15,16 +15,21 @@ namespace {
 
 struct Network : Backend {
     INetworkDefinition& net;
+    // tensorrt takes the size of the picture from it
+    ITensor* size;
+    int padding;
+    // what the last spread gave, the steps that read its textures wait for it
+    ITensor* done = nullptr;
+    int spreads = 0;
     std::vector<ITensor*> tensors;
+    // the builder reads both until the engine is ready
     std::deque<std::vector<uint16_t>> keep;
-    std::vector<std::unique_ptr<Glue>> plugins;
-    ITensor* time = nullptr;
-    int warped = -1;
-    std::vector<ITensor*> sources;
-    std::vector<Part> warp;
+    std::vector<std::unique_ptr<Step>> steps;
 
-    explicit Network(INetworkDefinition& net)
+    Network(INetworkDefinition& net, ITensor* size, int padding)
         : net(net)
+        , size(size)
+        , padding(padding)
     {
         unfolded_side = 3;
     }
@@ -37,20 +42,11 @@ struct Network : Backend {
         return object;
     }
 
-    Weights half(const std::vector<float>& numbers, bool pack = false)
+    Weights half(const std::vector<float>& numbers)
     {
-        const size_t count = numbers.size();
-        keep.emplace_back(count);
-        const size_t block = pack ? count / feature_channels : 0;
-        const size_t plain = block ? feature_start * block : count;
-        for (size_t i = 0; i < plain; i++)
-            keep.back()[i] = float_to_half(numbers[i]);
-        for (size_t i = plain; i < count; i++) {
-            const size_t c = (i - plain) / block;
-            const size_t dest = feature_start + (c % phase_count) * 8 + c / phase_count;
-            keep.back()[dest * block + i % block] = float_to_half(numbers[i]);
-        }
-        return Weights { DataType::kHALF, keep.back().data(), (int64_t)count };
+        keep.emplace_back(numbers.size());
+        std::transform(numbers.begin(), numbers.end(), keep.back().begin(), float_to_half);
+        return Weights { DataType::kHALF, keep.back().data(), (int64_t)numbers.size() };
     }
 
     Leaf wrap(ITensor* tensor, int c, int h, int w)
@@ -59,57 +55,124 @@ struct Network : Backend {
         return { (int)tensors.size() - 1, c, h, w };
     }
 
-    Leaf convolution(const std::string& name, const Leaf& input, const std::vector<float>& weight, const std::vector<float>& bias, int outputs,
-        int stride, float slope, bool activated, int shift) override
+    ITensor* step(const std::string& name, const Spec& spec, ITensor* input)
     {
-        if (input.id == warped && stride == 2 && activated && outputs == (input.c == 28 ? 16 : 32)) {
-            warped = -1;
-            const int groups = (input.c + 7) / 8;
-            std::vector<float> packed(9 * groups * outputs * 8, 0.f);
-            for (int k = 0; k < 9; k++)
-                for (int q = 0; q < input.c; q++)
-                    for (int o = 0; o < outputs; o++)
-                        packed[((k * groups + q / 8) * outputs + o) * 8 + q % 8] = weight[(o * input.c + q) * 9 + k];
-            packed.insert(packed.end(), bias.begin(), bias.end());
-            auto* weights = check(net.addConstant(Dims4(1, (int)packed.size(), 1, 1), half(packed)));
-            sources.push_back(weights->getOutput(0));
-            plugins.push_back(std::make_unique<Glue>(glue_spec(4, true, input.c, input.h, input.w, input.h, input.w, warp, outputs, slope)));
-            IPluginV3Layer* layer = check(net.addPluginV3(sources.data(), (int)sources.size(), nullptr, 0, *plugins.back()));
-            layer->setName(name.c_str());
-            return wrap(layer->getOutput(0), outputs, input.h / 2, input.w / 2);
-        }
-        const bool pack = shift != 0 && outputs == feature_channels;
-        IConvolutionLayer* conv = check(net.addConvolutionNd(*tensors[input.id], outputs, DimsHW(3, 3), half(weight, pack), half(bias, pack)));
-        conv->setPaddingNd(DimsHW(1, 1));
-        conv->setStrideNd(DimsHW(stride, stride));
-        conv->setName(name.c_str());
-        const int h = stride == 2 ? (input.h - 1) / 2 + 1 : input.h, w = stride == 2 ? (input.w - 1) / 2 + 1 : input.w;
-        if (!activated)
-            return wrap(conv->getOutput(0), outputs, h, w);
-        IActivationLayer* activation = check(net.addActivation(*conv->getOutput(0), ActivationType::kLEAKY_RELU));
-        activation->setAlpha(slope);
-        return wrap(activation->getOutput(0), outputs, h, w);
+        ITensor* inputs[] = { size, input, done };
+        steps.push_back(std::make_unique<Step>(spec));
+        IPluginV3Layer* layer = check(net.addPluginV3(inputs, spec.kind == Spec::JOIN && done ? 3 : 2, nullptr, 0, *steps.back()));
+        layer->setName(name.c_str());
+        return layer->getOutput(0);
     }
 
-    Leaf compose(const std::vector<Leaf>& inputs, const std::vector<Part>& parts, bool timed, int channels, int w, int h) override
+    Motion motion(const Glue& glue, size_t count) const
     {
-        std::vector<ITensor*> all;
-        for (const Leaf& input : inputs)
-            all.push_back(tensors[input.id]);
-        if (timed) {
-            if (!time)
-                throw std::runtime_error("the model reads the time in the frame step");
-            all.push_back(time);
+        if (count > max_blocks)
+            throw std::runtime_error("the model has too many blocks");
+        Motion motion = { };
+        for (size_t i = 0; i < count; i++) {
+            motion.scales[i] = (float)glue.pictures[0].w / (float)glue.blocks[i].w;
+            motion.shrinks[i] = 1 / motion.scales[i];
         }
-        if (timed && fuse_warp(inputs, parts, channels, w, h)) {
-            warped = (int)tensors.size();
-            sources = all;
-            warp = parts;
+        return motion;
+    }
+
+    Leaf convolution(const Leaf& input, const Kernel& kernel) override
+    {
+        const int stride = kernel.stride;
+        IConvolutionLayer* conv = check(net.addConvolutionNd(*tensors[input.id], kernel.outputs, DimsHW(3, 3), half(kernel.weight), half(kernel.bias)));
+        conv->setPaddingNd(DimsHW(1, 1));
+        conv->setStrideNd(DimsHW(stride, stride));
+        conv->setName(kernel.name.c_str());
+        ITensor* result = conv->getOutput(0);
+        if (kernel.activated) {
+            IActivationLayer* activation = check(net.addActivation(*result, ActivationType::kLEAKY_RELU));
+            activation->setAlpha(kernel.slope);
+            result = activation->getOutput(0);
         }
-        plugins.push_back(std::make_unique<Glue>(glue_spec((int)inputs.size(), timed, channels, h, w, inputs[0].h, inputs[0].w, parts)));
-        IPluginV3Layer* layer = check(net.addPluginV3(all.data(), (int)all.size(), nullptr, 0, *plugins.back()));
-        layer->setName(("glue " + std::to_string(plugins.size())).c_str());
-        return wrap(layer->getOutput(0), channels, h, w);
+        return wrap(result, kernel.outputs, (input.h + stride - 1) / stride, (input.w + stride - 1) / stride);
+    }
+
+    Leaf join(const Glue& glue, const Kernel& kernel) override
+    {
+        const int inputs = kernel.inputs, packs = (inputs + 3) / 4, groups = (inputs + 7) / 8, outputs = (kernel.outputs + 7) / 8 * 8;
+        const int moved = (int)glue.blocks.size();
+        const Spec spec = { Spec::JOIN, moved, motion(glue, moved), glue.scale, padding, packs, kernel.outputs, kernel.slope, 0, glue.sums_mask };
+        if (!kernels.joins.count(spec.join()) || padding % (glue.scale * 2))
+            throw std::runtime_error("the model has a block that is not supported");
+        std::vector<float> packed((size_t)9 * groups * outputs * 8 + outputs, 0.f);
+        for (int o = 0; o < kernel.outputs; o++) {
+            for (int q = 0; q < inputs; q++)
+                for (int k = 0; k < 9; k++)
+                    packed[((size_t)(k * groups + q / 8) * outputs + o) * 8 + q % 8] = kernel.weight[((size_t)o * inputs + q) * 9 + k];
+            packed[(size_t)9 * groups * outputs * 8 + o] = kernel.bias[o];
+        }
+        IConstantLayer* weights = check(net.addConstant(Dims4(1, (int64_t)packed.size(), 1, 1), half(packed)));
+        const Leaf& picture = glue.pictures[0];
+        return wrap(step(kernel.name, spec, weights->getOutput(0)), kernel.outputs, picture.h / glue.scale / 2, picture.w / glue.scale / 2);
+    }
+
+    Leaf unfold(const Leaf& input, const Kernel& kernel, int shift) override
+    {
+        const int pixels = 1 << (2 * shift);
+        const size_t size = kernel.weight.size() / kernel.outputs;
+        std::vector<float> weight(kernel.weight.size()), bias(kernel.outputs);
+        for (int o = 0; o < kernel.outputs; o++) {
+            const int place = tile_place(o / pixels, o % pixels, pixels);
+            std::copy_n(kernel.weight.begin() + o * size, size, weight.begin() + place * size);
+            bias[place] = kernel.bias[o];
+        }
+        return convolution(input, { kernel.name, weight, bias, kernel.inputs, kernel.outputs, 1, 0, false });
+    }
+
+    Leaf spread(const Leaf& tiles, int shift) override
+    {
+        Spec spec = { Spec::SPREAD };
+        spec.moved = spreads++;
+        spec.shift = shift;
+        done = step("spread " + std::to_string(spreads), spec, tensors[tiles.id]);
+        return wrap(done, tiles.c, tiles.h, tiles.w);
+    }
+
+    void finish(const Glue& glue) override
+    {
+        const int moved = (int)glue.blocks.size() - 1;
+        Spec spec = { Spec::FINISH, moved, motion(glue, moved) };
+        spec.shift = 2;
+        spec.sums_mask = glue.sums_mask;
+        if (!kernels.finishes.count({ moved, spec.sums_mask }))
+            throw std::runtime_error("the model has a block that is not supported");
+        done = step("finish", spec, tensors[glue.blocks.back().id]);
+    }
+};
+
+// the sizes of the blocks that go to textures
+struct Sizes : Backend {
+    std::vector<Leaf> spreads;
+    int count = 0;
+
+    Leaf convolution(const Leaf& input, const Kernel& kernel) override
+    {
+        return { count++, kernel.outputs, input.h / kernel.stride, input.w / kernel.stride };
+    }
+
+    Leaf join(const Glue& glue, const Kernel& kernel) override
+    {
+        return { count++, kernel.outputs, glue.pictures[0].h / glue.scale / 2, glue.pictures[0].w / glue.scale / 2 };
+    }
+
+    Leaf unfold(const Leaf& input, const Kernel&, int) override
+    {
+        return input;
+    }
+
+    Leaf spread(const Leaf& tiles, int) override
+    {
+        spreads.push_back(tiles);
+        return { count++, tiles.c, tiles.h, tiles.w };
+    }
+
+    void finish(const Glue&) override
+    {
     }
 };
 
@@ -117,8 +180,37 @@ const int MAX_SIDE = 4096;
 
 enum { MAKING, READY, BROKEN };
 
+// a picture for the texture units
+struct Texture {
+    void* array = nullptr;
+    unsigned long long texture = 0, surface = 0;
+
+    ~Texture()
+    {
+        if (surface)
+            cuda_surface_destroy(surface);
+        if (texture)
+            cuda_texture_destroy(texture);
+        if (array)
+            cuda_array_free(array);
+    }
+
+    // samples of 8 or 16 bits, or halves that a kernel writes
+    bool open(int w, int h, int channels, int bits, bool written)
+    {
+        ChannelFormat format = { { }, written ? FLOAT : UNSIGNED };
+        std::fill_n(format.bits, channels, bits);
+        if (!cuda_ok(cuda_array_create(&array, &format, w, h, written ? WRITABLE : 0)))
+            return false;
+        const ArrayResource resource = { 0, array };
+        TextureFormat read = { { CLAMP, CLAMP, CLAMP }, LINEAR };
+        read.read = written ? 0 : AS_FLOAT;
+        return cuda_ok(cuda_texture_create(&texture, &resource, &read, nullptr)) && (!written || cuda_ok(cuda_surface_create(&surface, &resource)));
+    }
+};
+
 struct Frame {
-    void* data = nullptr;
+    Texture luma, chroma, features;
     cudaEvent_t done = nullptr;
     int id = 0;
     int state = MAKING;
@@ -127,18 +219,20 @@ struct Frame {
     {
         if (done)
             cuda_event_destroy(done);
-        if (data)
-            cuda_free(data);
     }
 };
 
 struct Slot {
     IExecutionContext* pair = nullptr;
     IExecutionContext* frame = nullptr;
+    Texture blocks[max_blocks][PLANES];
     void* memory = nullptr;
     cudaStream_t stream = nullptr;
     cudaEvent_t done = nullptr;
+    Scene scene = { };
+    // the input of the engines, the finished picture and the output of the engines
     uint8_t* device = nullptr;
+    // two new pictures and a finished one
     uint8_t* host = nullptr;
 
     ~Slot()
@@ -197,8 +291,7 @@ struct Rife : YuvLayout {
     std::string engines;
     int padding = 32;
     int wide = 0, high = 0;
-    size_t tensor = 0;
-    int channels = 3;
+    std::vector<Leaf> spreads;
     std::vector<std::unique_ptr<Slot>> slots;
     std::vector<Slot*> idle;
     std::mutex lock;
@@ -206,15 +299,12 @@ struct Rife : YuvLayout {
     std::mutex cache;
     std::condition_variable settled;
     std::vector<std::shared_ptr<Frame>> held;
-    std::mutex spare;
-    std::vector<std::unique_ptr<Frame>> pool;
 
     ~Rife()
     {
         OnDevice active(device);
         slots.clear();
         held.clear();
-        pool.clear();
         delete pair;
         delete frame;
         delete runtime;
@@ -231,30 +321,25 @@ struct Rife : YuvLayout {
             held.push_back(frame);
             return frame;
         }
-        // the oldest frame goes first, so a free one is used before a new one is made
-        if (held.size() >= 4)
-            held.erase(held.begin());
-        std::unique_ptr<Frame> made;
-        {
-            const std::lock_guard<std::mutex> inner(spare);
-            if (!pool.empty()) {
-                made = std::move(pool.back());
-                pool.pop_back();
+        std::shared_ptr<Frame> made;
+        if (held.size() >= 4) {
+            const auto free = std::find_if(held.begin(), held.end(), [](const auto& item) { return item.use_count() == 1; });
+            if (free != held.end()) {
+                made = *free;
+                held.erase(free);
             }
         }
         if (!made) {
-            made = std::make_unique<Frame>();
-            if (!cuda_ok(cuda_malloc(&made->data, (size_t)channels * wide * high * 2)) || !cuda_ok(cuda_event_create(&made->done, DISABLE_TIMING)))
+            made = std::make_shared<Frame>();
+            const int bits = depth > 8 ? 16 : 8;
+            if (!made->luma.open(width, height, 1, bits, false) || !made->chroma.open(width >> half, height >> half, 2, bits, false)
+                || (frame && !made->features.open(wide, high, 4, 16, true)) || !cuda_ok(cuda_event_create(&made->done, DISABLE_TIMING)))
                 return nullptr;
         }
         made->id = id;
         made->state = MAKING;
-        std::shared_ptr<Frame> frame(made.release(), [this](Frame* item) {
-            const std::lock_guard<std::mutex> inner(spare);
-            pool.emplace_back(item);
-        });
-        held.push_back(frame);
-        return frame;
+        held.push_back(made);
+        return made;
     }
 
     void publish(const std::shared_ptr<Frame>& frame, int state)
@@ -268,42 +353,60 @@ struct Rife : YuvLayout {
         settled.notify_all();
     }
 
-    void drop()
+    // tensorrt wants tensors on 256 bytes
+    static size_t align(size_t size)
     {
-        const std::lock_guard<std::mutex> guard(cache);
-        held.clear();
-        const std::lock_guard<std::mutex> inner(spare);
-        pool.clear();
+        return (size + 255) / 256 * 256;
+    }
+
+    Dims4 input_size() const
+    {
+        return Dims4(1, 1, high / padding, wide / padding);
+    }
+
+    size_t input_bytes() const
+    {
+        return align(sizeof(float) * (high / padding) * (wide / padding));
+    }
+
+    IExecutionContext* context(ICudaEngine& engine, Slot& slot, size_t& memory) const
+    {
+        attached = &slot.scene;
+        IExecutionContext* made = engine.createExecutionContext(ExecutionContextAllocationStrategy::kUSER_MANAGED);
+        attached = nullptr;
+        if (!made || !made->setInputShape("size", input_size()) || !made->setTensorAddress("size", slot.device)
+            || !made->setTensorAddress("done", slot.device + input_bytes() + align(packed_size))) {
+            delete made;
+            return nullptr;
+        }
+        memory = std::max<size_t>(memory, made->updateDeviceMemorySizeForShapes());
+        return made;
     }
 
     bool open(Slot& slot)
     {
-        if (!(slot.pair = pair->createExecutionContext(ExecutionContextAllocationStrategy::kUSER_MANAGED)))
+        if (!cuda_ok(cuda_malloc((void**)&slot.device, input_bytes() + align(packed_size) + 256))
+            || !cuda_ok(cuda_malloc_host((void**)&slot.host, 3 * align(packed_size))))
             return false;
-        if (!slot.pair->setInputShape("frame0", Dims4(1, channels, high, wide))
-            || !slot.pair->setInputShape("frame1", Dims4(1, channels, high, wide)))
+        size_t memory = 0;
+        if (!(slot.pair = context(*pair, slot, memory)) || (frame && !(slot.frame = context(*frame, slot, memory))))
             return false;
-        size_t memory = slot.pair->updateDeviceMemorySizeForShapes();
-        if (frame) {
-            if (!(slot.frame = frame->createExecutionContext(ExecutionContextAllocationStrategy::kUSER_MANAGED))
-                || !slot.frame->setInputShape("rgb", Dims4(1, 3, high, wide)))
-                return false;
-            memory = std::max<size_t>(memory, slot.frame->updateDeviceMemorySizeForShapes());
-        }
-        // tensorrt wants tensors on 256 bytes
-        const auto align = [](size_t size) { return (size + 255) / 256 * 256; };
-        const size_t device = align(packed_size) + align(tensor) + 256;
-        const size_t host = 3 * align(packed_size) + 256;
-        if (!cuda_ok(cuda_malloc(&slot.memory, memory)) || !cuda_ok(cuda_malloc((void**)&slot.device, device))
-            || !cuda_ok(cuda_malloc_host((void**)&slot.host, host)))
+        if (memory && !cuda_ok(cuda_malloc(&slot.memory, memory)))
             return false;
         slot.pair->setDeviceMemoryV2(slot.memory, (int64_t)memory);
         if (slot.frame)
             slot.frame->setDeviceMemoryV2(slot.memory, (int64_t)memory);
+        for (size_t i = 0; i < spreads.size(); i++) {
+            const int c = spreads[i].c, w = spreads[i].w, h = spreads[i].h;
+            for (int plane = 0; plane < (c > 5 ? PLANES : 2); plane++) {
+                if (!slot.blocks[i][plane].open(w, h, plane == MASK ? 1 : 4, 16, true))
+                    return false;
+            }
+        }
         return cuda_ok(cuda_stream_create(&slot.stream, NON_BLOCKING)) && cuda_ok(cuda_event_create(&slot.done, BLOCKING_SYNC | DISABLE_TIMING));
     }
 
-    ICudaEngine* engine(const std::string& kind, const char* input, const Edit& edit, float base, float span)
+    ICudaEngine* engine(const std::string& kind, const Edit& edit, float base, float span)
     {
         const auto hd = [](int64_t w, int64_t h) { return w * h >= 1280 * 720; };
         const bool large = hd(wide, high);
@@ -311,19 +414,34 @@ struct Rife : YuvLayout {
         monitor.base = base;
         monitor.span = span;
         const auto fits = [&](ICudaEngine& found) {
-            const Dims low = found.getProfileShape(input, 0, OptProfileSelector::kMIN),
-                       top = found.getProfileShape(input, 0, OptProfileSelector::kMAX);
-            return low.d[2] <= high && low.d[3] <= wide && top.d[2] >= high && top.d[3] >= wide;
+            const Dims low = found.getProfileShape("size", 0, OptProfileSelector::kMIN),
+                       top = found.getProfileShape("size", 0, OptProfileSelector::kMAX);
+            const int h = high / padding, w = wide / padding;
+            return low.d[2] <= h && low.d[3] <= w && top.d[2] >= h && top.d[3] >= w;
         };
         return load_engine(runtime, name, suffix, edit, fits, monitor);
     }
 
+    // the network has to live until the engine is built
     template <class F>
-    Edit editor(F body)
+    Edit editor(std::unique_ptr<Network>& network, F body)
     {
-        return [body](INetworkDefinition& net, IOptimizationProfile& profile) {
+        return [&network, body, this](INetworkDefinition& net, IOptimizationProfile& profile) {
             try {
-                body(net, profile);
+                ITensor* size = net.addInput("size", DataType::kFLOAT, Dims4(1, 1, -1, -1));
+                if (!size)
+                    throw std::runtime_error("tensorrt could not change the model");
+                // any size up to a square of this side, a larger video builds again
+                const int side = std::max({ MAX_SIDE, high, wide }) / padding;
+                profile.setDimensions("size", OptProfileSelector::kMIN, Dims4(1, 1, 1, 1));
+                profile.setDimensions("size", OptProfileSelector::kOPT, input_size());
+                profile.setDimensions("size", OptProfileSelector::kMAX, Dims4(1, 1, side, side));
+                size->setAllowedFormats(1U << (int)TensorFormat::kLINEAR);
+                network = std::make_unique<Network>(net, size, padding);
+                body(*network);
+                network->done->setName("done");
+                net.markOutput(*network->done);
+                network->done->setAllowedFormats(1U << (int)TensorFormat::kLINEAR);
                 return true;
             } catch (const std::runtime_error& error) {
                 fail(error.what());
@@ -332,25 +450,16 @@ struct Rife : YuvLayout {
         };
     }
 
-    ITensor* input(INetworkDefinition& net, IOptimizationProfile& profile, const char* name, int c)
+    void lower_frame(Backend& backend) const
     {
-        ITensor* tensor = net.addInput(name, DataType::kHALF, Dims4(1, c, -1, -1));
-        if (!tensor)
-            throw std::runtime_error("tensorrt could not change the model");
-        // any size up to a square of this side, a larger video builds again
-        const int side = std::max({ MAX_SIDE, high, wide });
-        profile.setDimensions(name, OptProfileSelector::kMIN, Dims4(1, c, padding, padding));
-        profile.setDimensions(name, OptProfileSelector::kOPT, Dims4(1, c, high, wide));
-        profile.setDimensions(name, OptProfileSelector::kMAX, Dims4(1, c, side, side));
-        tensor->setAllowedFormats(1U << (int)TensorFormat::kLINEAR);
-        return tensor;
+        Lowering(backend, model, plan).frame({ -2, 3, high, wide });
     }
 
-    void output(INetworkDefinition& net, ITensor* tensor, const char* name)
+    // the kernels read the pictures from the scene, the ids only tell them apart
+    void lower_pair(Backend& backend) const
     {
-        tensor->setName(name);
-        net.markOutput(*tensor);
-        tensor->setAllowedFormats(1U << (int)TensorFormat::kLINEAR);
+        const auto both = [&](int id, int c) { return std::vector<Leaf> { { id, c, high, wide }, { id - 1, c, high, wide } }; };
+        Lowering(backend, model, plan).pair(both(-2, 3), plan.cached[0] >= 0 ? both(-4, plan.features) : std::vector<Leaf>());
     }
 
     // a rife that ran before keeps its engines, and its slots when the size is the same
@@ -359,7 +468,7 @@ struct Rife : YuvLayout {
         forget();
         const bool same = w == width && h == height && half == !yuv444 && bits == depth;
         layout(w, h, matrix, full, yuv444, bits);
-        drop();
+        held.clear();
         if (!slots.empty() && same)
             return true;
         slots.clear();
@@ -371,12 +480,11 @@ struct Rife : YuvLayout {
                                                                                                            : 32;
         wide = (w + padding - 1) / padding * padding;
         high = (h + padding - 1) / padding * padding;
-        tensor = (size_t)3 * wide * high * 2;
 
         if (!loaded) {
             try {
                 model = read_model(folder);
-                engines = "graph4-" + std::to_string(model.hash) + "-";
+                engines = "graph5-" + std::to_string(model.hash) + "-";
                 plan = plan_of(model);
             } catch (const std::exception& error) {
                 fail(error.what());
@@ -384,7 +492,6 @@ struct Rife : YuvLayout {
             }
             loaded = true;
         }
-        channels = plan.cached[0] >= 0 ? 3 + plan.features : 3;
         if (!runtime && !(runtime = (IRuntime*)create_runtime(&logger, NV_TENSORRT_VERSION)))
             return false;
         register_glue();
@@ -393,26 +500,20 @@ struct Rife : YuvLayout {
         pair = frame = nullptr;
         std::unique_ptr<Network> encoder, joiner;
         const float split = plan.cached[0] >= 0 ? 0.1f : 0.f;
+        try {
+            Sizes sizes;
+            lower_pair(sizes);
+            spreads = sizes.spreads;
+        } catch (const std::runtime_error& error) {
+            fail(error.what());
+            return false;
+        }
         if (plan.cached[0] >= 0) {
-            frame = engine("frame", "rgb", editor([&](INetworkDefinition& net, IOptimizationProfile& profile) {
-                encoder = std::make_unique<Network>(net);
-                const Leaf picture = encoder->wrap(input(net, profile, "rgb", 3), 3, high, wide);
-                const Leaf features = Lowering(*encoder, model, plan).frame(picture);
-                output(net, encoder->tensors[features.id], "feat");
-            }),
-                0, split);
+            frame = engine("frame", editor(encoder, [&](Network& network) { lower_frame(network); }), 0, split);
             if (!frame)
                 return false;
         }
-        pair = engine("pair", "frame0", editor([&](INetworkDefinition& net, IOptimizationProfile& profile) {
-            joiner = std::make_unique<Network>(net);
-            const Leaf first = joiner->wrap(input(net, profile, "frame0", channels), channels, high, wide);
-            const Leaf second = joiner->wrap(input(net, profile, "frame1", channels), channels, high, wide);
-            joiner->time = net.addInput("time", DataType::kFLOAT, Dims4(1, 1, 1, 1));
-            const Leaf result = Lowering(*joiner, model, plan).pair(first, second);
-            output(net, joiner->tensors[result.id], "out0");
-        }),
-            split, 1 - split);
+        pair = engine("pair", editor(joiner, [&](Network& network) { lower_pair(network); }), split, 1 - split);
         if (!pair)
             return false;
         std::error_code error;
@@ -422,15 +523,13 @@ struct Rife : YuvLayout {
         }
         // more slots gain little
         for (int count = 0; count < 2; count++) {
-            slots.push_back(std::make_unique<Slot>());
-            if (open(*slots.back()))
+            auto slot = std::make_unique<Slot>();
+            if (open(*slot)) {
+                slots.push_back(std::move(slot));
                 idle.push_back(slots.back().get());
-            else {
-                slots.pop_back();
-                if (idle.empty()) {
-                    fail("tensorrt could not set up the engine");
-                    return false;
-                }
+            } else if (idle.empty()) {
+                fail("tensorrt could not set up the engine");
+                return false;
             }
         }
         forget();
@@ -455,24 +554,36 @@ struct Rife : YuvLayout {
         ready.notify_one();
     }
 
-    Yuv yuv() const
+    // what all steps of a picture need
+    Scene scene() const
     {
-        return { width, height, (int)planes[1], (int)planes[2], half, wide, high, wide * high, depth, color[0], color[1], color[2], color[3], color[4],
-            color[5], color[6], color[7], color[8], color[9], color[10], color[11], color[12], color[13] };
+        Scene scene = { };
+        scene.color = color;
+        scene.width = width;
+        scene.height = height;
+        scene.half = half;
+        scene.depth = depth;
+        scene.pitch = pitch;
+        scene.rows = rows;
+        scene.unit = unit;
+        return scene;
     }
 
-    bool make(Slot& slot, Frame& frame, const Picture& picture, uint8_t* host)
+    bool make(Slot& slot, Frame& frame, const Picture& picture, int index)
     {
-        pack(picture, host, true);
-        Yuv args = yuv();
-        const uint8_t* source = slot.device;
-        void* in[] = { &source, &frame.data, &args };
-        const Dim3 block = { 16, 16, 1 }, grid = { (unsigned)(wide + 15) / 16, (unsigned)(high + 15) / 16, 1 };
-        if (cuda_memcpy(slot.device, host, packed_size, TO_DEVICE, slot.stream) || cuda_launch(kernels.yuv_in, grid, block, in, 0, slot.stream))
+        uint8_t* host = slot.host + index * align(packed_size);
+        YuvLayout::write(picture, host);
+        const int size = depth > 8 ? 2 : 1;
+        if (cuda_array_copy(frame.luma.array, 0, 0, host, pitch * size, width * size, height, TO_DEVICE, slot.stream)
+            || cuda_array_copy(frame.chroma.array, 0, 0, host + chroma_start() * size, (pitch >> half) * 2 * size, (width >> half) * 2 * size, height >> half,
+                TO_DEVICE, slot.stream))
             return false;
         if (slot.frame) {
-            if (!slot.frame->setTensorAddress("rgb", frame.data)
-                || !slot.frame->setTensorAddress("feat", (char*)frame.data + (size_t)3 * wide * high * 2) || !slot.frame->enqueueV3(slot.stream))
+            Scene& scene = slot.scene = this->scene();
+            scene.luma[0] = frame.luma.texture;
+            scene.chroma[0] = frame.chroma.texture;
+            scene.write[0][FLOW] = frame.features.surface;
+            if (!slot.frame->enqueueV3(slot.stream))
                 return false;
         }
         return !cuda_event_record(frame.done, slot.stream);
@@ -480,7 +591,6 @@ struct Rife : YuvLayout {
 
     bool run(Slot& slot, const Picture& first, const Picture& second, float time, const Picture& output)
     {
-        const auto align = [](size_t size) { return (size + 255) / 256 * 256; };
         const Picture* pictures[2] = { &first, &second };
         std::shared_ptr<Frame> frames[2];
         bool fresh[2] = { };
@@ -511,7 +621,7 @@ struct Rife : YuvLayout {
         bool made = true;
         for (int index = 0; index < 2; index++) {
             if (fresh[index]) {
-                made = made && make(slot, *frames[index], *pictures[index], slot.host + index * align(packed_size));
+                made = made && make(slot, *frames[index], *pictures[index], index);
                 publish(frames[index], made ? READY : BROKEN);
                 open[index].frame = nullptr;
             }
@@ -526,25 +636,26 @@ struct Rife : YuvLayout {
             if (frames[index]->state == BROKEN || cuda_stream_wait_event(slot.stream, frames[index]->done, 0))
                 return false;
         }
-        const size_t result = align(packed_size), moment = result + align(tensor);
-        float* stored = (float*)(slot.host + 3 * align(packed_size));
-        *stored = time;
-        if (cuda_memcpy(slot.device + moment, stored, sizeof(float), TO_DEVICE, slot.stream)
-            || !slot.pair->setTensorAddress("frame0", frames[0]->data) || !slot.pair->setTensorAddress("frame1", frames[1]->data)
-            || !slot.pair->setTensorAddress("time", slot.device + moment) || !slot.pair->setTensorAddress("out0", slot.device + result)
-            || !slot.pair->enqueueV3(slot.stream))
-            return false;
-        Yuv args = yuv();
-        const void* rgb = slot.device + result;
-        void* sink = slot.device;
-        void* out[] = { &rgb, &sink, &args };
-        const unsigned w = (width + half) >> half, h = (height + half) >> half;
+        Scene& scene = slot.scene = this->scene();
+        for (int side = 0; side < 2; side++) {
+            scene.luma[side] = frames[side]->luma.texture;
+            scene.chroma[side] = frames[side]->chroma.texture;
+            scene.features[side] = frames[side]->features.texture;
+        }
+        for (int block = 0; block < max_blocks; block++) {
+            for (int plane = 0; plane < PLANES; plane++) {
+                scene.read[block][plane] = slot.blocks[block][plane].texture;
+                scene.write[block][plane] = slot.blocks[block][plane].surface;
+            }
+        }
+        scene.time = time;
+        scene.yuv = slot.device + input_bytes();
         uint8_t* host = slot.host + 2 * align(packed_size);
-        if (cuda_launch(kernels.yuv_out, { (w + 31) / 32, (h + 7) / 8, 1 }, { 32, 8, 1 }, out, 0, slot.stream)
-            || cuda_memcpy(host, slot.device, packed_size, TO_HOST, slot.stream) || cuda_event_record(slot.done, slot.stream) || cuda_event_wait(slot.done))
+        if (!slot.pair->enqueueV3(slot.stream) || cuda_memcpy(host, scene.yuv, packed_size, TO_HOST, slot.stream)
+            || cuda_event_record(slot.done, slot.stream) || cuda_event_wait(slot.done))
             return false;
         clean.done = true;
-        pack(output, host, false);
+        YuvLayout::read(host, output);
         return true;
     }
 
@@ -704,8 +815,10 @@ EXPORT void* rife_create(const char* models)
 
 EXPORT int rife_prepare_depth(void* rife, int width, int height, int matrix, int full, int yuv444, int bits, void (*report)(void*, float), void* user)
 {
-    if (bits != 8 && bits != 10 && bits != 12 && bits != 16)
-        return 0;
+    if (!YuvLayout::valid(width, height, yuv444, bits)) {
+        fail("unsupported frame format");
+        return 1;
+    }
     auto& group = *(Devices<Rife>*)rife;
     int index = 0;
     return group.prepare([&](Rife& engine) {

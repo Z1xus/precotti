@@ -1,0 +1,67 @@
+layout(push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int pitch;
+    int cstep;
+    float slope;
+    float time;
+    float luma_scale;
+    float luma_bias;
+    float chroma_scale;
+    float chroma_bias;
+    float r_v;
+    float g_u;
+    float g_v;
+    float b_u;
+    float chroma_step;
+} p;
+
+vec3 color(sampler2D luma, sampler2D chroma, vec2 at)
+{
+    float y = textureLod(luma, at, 0.0).r * p.luma_scale + p.luma_bias;
+    vec2 uv = textureLod(chroma, at * p.chroma_step, 0.0).rg * p.chroma_scale + p.chroma_bias;
+    return clamp(vec3(y + p.r_v * uv.y, y + p.g_u * uv.x + p.g_v * uv.y, y + p.b_u * uv.x), 0.0, 1.0);
+}
+
+// the channels of a pixel of the input of a block, 4 in a pack
+void glue(ivec2 pos, out vec4 packs[PACKS])
+{
+    vec2 center = (vec2(pos) + 0.5) * SCALE;
+#if PICTURES == 1
+    packs[0] = vec4(color(luma0, chroma0, center), 0.0);
+#else
+    vec3 first = vec3(0.0), second = vec3(0.0);
+#if FEATURES
+    vec4 first_features = vec4(0.0), second_features = vec4(0.0);
+#endif
+    vec4 flow;
+    [[unroll]]
+    for (int i = 0; i < SAMPLES; i++)
+    {
+        vec2 at = center + (SAMPLES == 1 ? vec2(0.0) : vec2(i & 1, i >> 1) - 0.5);
+        flow = flow_at(at);
+        first += color(luma0, chroma0, at + flow.xy) / SAMPLES;
+        second += color(luma1, chroma1, at + flow.zw) / SAMPLES;
+#if FEATURES
+        first_features += textureLod(features0, at + flow.xy, 0.0) / SAMPLES;
+        second_features += textureLod(features1, at + flow.zw, 0.0) / SAMPLES;
+#endif
+    }
+    packs[0] = vec4(first, second.r);
+#if FEATURES
+    packs[1] = vec4(second.gb, first_features.xy);
+    packs[2] = vec4(first_features.zw, second_features.xy);
+    packs[3] = vec4(second_features.zw, p.time, mask_at(center));
+#else
+    packs[1] = vec4(second.gb, p.time, mask_at(center));
+#endif
+#if EXTRAS
+    packs[4] = textureLod(extra0, center / EXTRAS, 0.0);
+    packs[5] = textureLod(extra1, center / EXTRAS, 0.0);
+#endif
+#if FLOWS
+    packs[PACKS - 1] = (SAMPLES == 1 ? flow : flow_at(center)) / SCALE;
+#endif
+#endif
+}

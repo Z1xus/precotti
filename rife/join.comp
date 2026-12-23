@@ -1,141 +1,64 @@
-#version 450
-#extension GL_EXT_control_flow_attributes : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_memory_scope_semantics : require
-#extension GL_EXT_shader_explicit_arithmetic_types : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#extension GL_EXT_shader_16bit_storage : require
-#extension GL_KHR_cooperative_matrix : require
+layout(binding = OUTPUT) writeonly buffer Output { f16vec4 dst[]; };
+layout(binding = OUTPUT + 1) readonly buffer Weights { uvec2 weights[]; };
 
-layout(binding = 0) readonly buffer First { float16_t a[]; };
-layout(binding = 1) readonly buffer Flow { f16vec4 flow[]; };
-layout(binding = 2) readonly buffer Second { float16_t b[]; };
-layout(binding = 3) readonly buffer Features { float16_t features[]; };
-layout(binding = 4) writeonly buffer OutputBuf { f16vec4 dst[]; };
-layout(binding = 5) readonly buffer Weights { uvec2 weights[]; };
-layout(push_constant) uniform parameter
-{
-    int w;
-    int h;
-    int cs;
-    int fs;
-    int opitch;
-    int os;
-    float slope;
-    float time;
-} p;
-
-// 1 pack for a picture, 3 or 7 for two moved pictures without or with features
-layout(constant_id = 0) const int PACKS = 7;
-layout(constant_id = 1) const int BLOCKS = 1;
 #define ORDER gl_CooperativeMatrixLayoutRowMajor
 #define ACC coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
-#define PATCH (33 * 9)
+// an even row, a matrix starts at each second pixel
+#define LINE 34
+#define PATCH (LINE * 9)
 shared f16vec4 pixels[PACKS * PATCH];
-shared uvec2 cells[64 * 6];
 
-void sample_frame(bool second, vec2 pos, out float value[7])
+// a subgroup takes 8x4 pixels in squares of 2x2, which the texture units read at once, the last row and column come after them
+ivec2 place(int i)
 {
-    ivec2 origin = ivec2(floor(pos));
-    ivec2 l = clamp(origin, ivec2(0), ivec2(p.w - 1, p.h - 1));
-    ivec2 r = clamp(origin + 1, ivec2(0), ivec2(p.w - 1, p.h - 1));
-    vec2 t = pos - vec2(l);
-    [[unroll]]
-    for (int i = 0; i < PACKS; i++)
-    {
-        int u = i * p.cs + l.y * p.w, v = i * p.cs + r.y * p.w;
-        float ul = second ? float(b[u + l.x]) : float(a[u + l.x]);
-        float ur = second ? float(b[u + r.x]) : float(a[u + r.x]);
-        float dl = second ? float(b[v + l.x]) : float(a[v + l.x]);
-        float dr = second ? float(b[v + r.x]) : float(a[v + r.x]);
-        value[i] = mix(mix(ul, ur, t.x), mix(dl, dr, t.x), t.y);
-    }
+    if (i < 256)
+        return ivec2(i >> 5 & 3, i >> 7) * ivec2(8, 4) + ivec2(i & 1 | i >> 1 & 6, i >> 1 & 1 | i >> 3 & 2);
+    return i < 288 ? ivec2(i - 256, 8) : ivec2(32, i - 288);
 }
 
-void fetch(int j, ivec2 pos)
+void fetch(ivec2 origin, ivec2 at)
 {
-    if (uint(pos.x) >= uint(p.w) || uint(pos.y) >= uint(p.h))
-    {
-        for (int k = 0; k < PACKS; k++)
-            pixels[j + k * PATCH] = f16vec4(0.0);
-        return;
-    }
-    if (PACKS == 1)
-    {
-        int at = pos.y * p.w + pos.x;
-        pixels[j] = f16vec4(a[at], a[at + p.cs], a[at + 2 * p.cs], 0.0);
-        return;
-    }
-    f16vec4 f = flow[pos.y * p.w + pos.x];
-    float u[7], v[7];
-    sample_frame(false, vec2(pos) + vec2(f.xy), u);
-    sample_frame(true, vec2(pos) + vec2(f.zw), v);
-    pixels[j] = f16vec4(u[0], u[1], u[2], v[0]);
-    pixels[j + (PACKS - 1) * PATCH] = f;
-    if (PACKS == 3)
-    {
-        pixels[j + PATCH] = f16vec4(v[1], v[2], p.time, features[pos.y * p.w + pos.x]);
-        return;
-    }
-    pixels[j + PATCH] = f16vec4(v[1], v[2], u[3], u[4]);
-    pixels[j + 2 * PATCH] = f16vec4(u[5], u[6], v[3], v[4]);
-    vec2 q = clamp(vec2(pos) * 0.5 - 0.25, vec2(0), vec2(p.w / 2 - 1, p.h / 2 - 1));
-    ivec2 base = ivec2(floor(q));
-    vec2 t = fract(q);
-    float extra[9];
-    for (int i = 0; i < 9; i++)
-        extra[i] = 0.0;
+    const ivec2 pos = origin + at;
+    const int j = at.y * LINE + at.x;
+    vec4 packs[PACKS];
+    const bool inside = uint(pos.x) < uint(p.w * 2) && uint(pos.y) < uint(p.h * 2);
+    if (inside)
+        glue(pos, packs);
     [[unroll]]
-    for (int k = 0; k < 4; k++)
+    for (int k = 0; k < PACKS; k++)
     {
-        ivec2 z = min(base + ivec2(k & 1, k >> 1), ivec2(p.w / 2 - 1, p.h / 2 - 1));
-        int at = (((z.y + 2) >> 2) * ((p.w / 8 + 32) / 16 * 16) + ((z.x + 2) >> 2) + 1) * 16 + (z.y & 3) * 4 + (z.x & 3);
-        float weight = ((k & 1) == 0 ? 1.0 - t.x : t.x) * (k < 2 ? 1.0 - t.y : t.y);
-        [[unroll]]
-        for (int i = 0; i < 9; i++)
-            extra[i] += weight * float(features[at + (4 + i) * 16 * p.fs]);
+        pixels[j + k * PATCH] = inside ? f16vec4(packs[k]) : f16vec4(0.0);
+        if (at.x == 32)
+            pixels[j + k * PATCH + 1] = f16vec4(0.0);
     }
-    pixels[j + 3 * PATCH] = f16vec4(v[5], v[6], p.time, extra[0]);
-    pixels[j + 4 * PATCH] = f16vec4(extra[1], extra[2], extra[3], extra[4]);
-    pixels[j + 5 * PATCH] = f16vec4(extra[5], extra[6], extra[7], extra[8]);
 }
 
 void main()
 {
     int lane = int(gl_SubgroupInvocationID), row = int(gl_SubgroupID);
     ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(16, 4);
-    for (int j = int(gl_LocalInvocationIndex); j < PATCH; j += 128)
-        fetch(j, origin * 2 - 1 + ivec2(j % 33, j / 33));
+    for (int i = int(gl_LocalInvocationIndex); i < 33 * 9; i += 128)
+        fetch(origin * 2 - 1, place(i));
     barrier();
     ACC sum[BLOCKS];
     [[unroll]]
     for (int i = 0; i < BLOCKS; i++)
         coopMatLoad(sum[i], weights, i * 4, 0, ORDER);
-    int slot = row * 16 * 6;
-    for (int k = 0; k < PACKS * 9; k += 4)
+    // a row of a matrix is 4 pixels side by side, the kernel has a zero for the last one
+    [[unroll]]
+    for (int k = 0; k < PACKS * 3; k++)
     {
-        [[unroll]]
-        for (int i = 0; i < 2; i++)
-        {
-            int t = k + (lane & 1) + 2 * i;
-            int pixel = (2 * row + t % 9 / 3) * 33 + (lane & ~1) + t % 3;
-            f16vec4 value = t < PACKS * 9 ? pixels[t / 9 * PATCH + pixel] : f16vec4(0.0);
-            cells[slot + (lane >> 1) * 6 + (lane & 1) + i * 2] = uvec2(packHalf2x16(vec2(value.xy)), packHalf2x16(vec2(value.zw)));
-        }
-        subgroupBarrier();
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> left;
-        coopMatLoad(left, cells, slot, 6, ORDER);
+        coopMatLoad(left, pixels, k / 3 * PATCH + (2 * row + k % 3) * LINE, 2, ORDER);
         [[unroll]]
         for (int i = 0; i < BLOCKS; i++)
         {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> right;
-            coopMatLoad(right, weights, BLOCKS * (4 + k * 16) + i * 4, BLOCKS * 4, ORDER);
+            coopMatLoad(right, weights, BLOCKS * (4 + k * 64) + i * 4, BLOCKS * 4, ORDER);
             sum[i] = coopMatMulAdd(left, right, sum[i]);
         }
-        subgroupBarrier();
     }
-    const int width = p.w / 2;
-    if (origin.x >= width || origin.y + row >= p.h / 2)
+    if (origin.x >= p.w || origin.y + row >= p.h)
         return;
     [[unroll]]
     for (int i = 0; i < BLOCKS; i++)
@@ -143,14 +66,14 @@ void main()
         [[unroll]]
         for (int e = 0; e < sum[i].length(); e++)
             sum[i][e] = sum[i][e] < float16_t(0) ? sum[i][e] * float16_t(p.slope) : sum[i][e];
-        const int at = i * p.os + (origin.y + row) * p.opitch;
+        const int at = i * p.cstep + (origin.y + row) * p.pitch;
         coopMatStore(sum[i], dst, (at + origin.x + 1) * 4, 4, ORDER);
-        if (origin.x + 16 >= width)
+        if (origin.x + 16 >= p.w)
         {
             memoryBarrierBuffer();
             subgroupBarrier();
             if (lane < 8)
-                dst[(at + (lane < 4 ? 0 : width + 1)) * 4 + lane % 4] = f16vec4(0);
+                dst[(at + (lane < 4 ? 0 : p.w + 1)) * 4 + lane % 4] = f16vec4(0);
         }
     }
 }

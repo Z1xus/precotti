@@ -28,3 +28,16 @@ patch(src/command.cpp
 patch(src/command.cpp
     "\n\n        VkResult ret = vkQueueSubmit(compute_queue, 1, &submitInfo, d->compute_command_fence);"
     "\n\n        const std::vector<VkPipelineStageFlags> stages(before.size(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);\n        submitInfo.waitSemaphoreCount = (uint32_t)before.size();\n        submitInfo.pWaitSemaphores = before.data();\n        submitInfo.pWaitDstStageMask = stages.data();\n        submitInfo.signalSemaphoreCount = after ? 1 : 0;\n        submitInfo.pSignalSemaphores = &after;\n\n        VkResult ret = vkQueueSubmit(compute_queue, 1, &submitInfo, d->compute_command_fence);")
+
+# a shader without its bindings must not be left out silently
+patch(src/command.cpp
+    "NCNN_LOGE(\"vkCreateDescriptorPool failed %d\", ret);\n                    return;"
+    "NCNN_LOGE(\"vkCreateDescriptorPool failed %d\", ret);\n                    throw std::bad_alloc();")
+patch(src/command.cpp
+    "NCNN_LOGE(\"vkAllocateDescriptorSets failed %d\", ret);\n                    return;"
+    "NCNN_LOGE(\"vkAllocateDescriptorSets failed %d\", ret);\n                    d->descriptor_pools.pop_back();\n                    vkDestroyDescriptorPool(vkdev->vkdevice(), descriptor_pool, 0);\n                    throw std::bad_alloc();")
+
+# rife reads its pictures with the filter of the gpu, the shaders of ncnn read an image only at whole pixels
+patch(src/gpu.cpp
+    "samplerCreateInfo.magFilter = VK_FILTER_NEAREST;\n        samplerCreateInfo.minFilter = VK_FILTER_NEAREST;"
+    "samplerCreateInfo.magFilter = VK_FILTER_LINEAR;\n        samplerCreateInfo.minFilter = VK_FILTER_LINEAR;")

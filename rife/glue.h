@@ -8,33 +8,41 @@ namespace {
 
 const char* const GLUE = "RifeGlue";
 
-struct Shape {
-    int inputs, timed, channels, height, width, count;
-    int simple;
-    int ref_height, ref_width;
-    int outputs;
+struct Spec {
+    enum Kind { JOIN, SPREAD, FINISH } kind;
+    // the blocks before this step
+    int moved;
+    Motion motion;
+    // the pixels of the picture in a pixel of the input of a join, and in one of the input of the engine
+    int scale, padding;
+    int packs, outputs;
     float slope;
+    int shift;
+    bool sums_mask;
+
+    JoinKind join() const
+    {
+        return { packs, (outputs + 7) / 8, moved, moved && scale > 1 ? 4 : 1 };
+    }
 };
 
-class Glue : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
+// the steps of an execution context take the scene that is set while tensorrt makes it
+thread_local const Scene* attached = nullptr;
+
+// a step between the convolutions, the scene names what it reads and writes besides its tensors
+class Step : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
 public:
-    explicit Glue(std::vector<char> spec)
-        : spec(std::move(spec))
+    explicit Step(const Spec& spec, const Scene* scene = nullptr)
+        : spec(spec)
+        , scene(scene)
     {
         fields.nbFields = 1;
         fields.fields = &field;
-        refresh();
     }
 
-    Glue(const Glue& other)
-        : Glue(other.spec)
+    Step(const Step& other)
+        : Step(other.spec, other.scene)
     {
-    }
-
-    ~Glue() override
-    {
-        if (device)
-            cuda_free(device);
     }
 
     IPluginCapability* getCapabilityInterface(PluginCapabilityType type) noexcept override
@@ -49,7 +57,7 @@ public:
     IPluginV3* clone() noexcept override
     {
         try {
-            return new Glue(*this);
+            return new Step(*this);
         } catch (...) {
             return nullptr;
         }
@@ -61,7 +69,7 @@ public:
     }
     const char* getPluginVersion() const noexcept override
     {
-        return "4";
+        return "5";
     }
     const char* getPluginNamespace() const noexcept override
     {
@@ -79,29 +87,30 @@ public:
         return 0;
     }
 
+    // a step without a tensor as its result gives one number, which the steps after it wait for
     int32_t getOutputShapes(
         const DimsExprs* inputs, int32_t, const DimsExprs*, int32_t, DimsExprs* outputs, int32_t, IExprBuilder& builder) noexcept override
     {
-        const auto scaled = [&](const IDimensionExpr* from, int size, int reference) {
-            return builder.operation(DimensionOperation::kFLOOR_DIV, *builder.operation(DimensionOperation::kPROD, *from, *builder.constant(size)),
-                *builder.constant(reference));
+        const bool join = spec.kind == Spec::JOIN;
+        const auto side = [&](int d) {
+            return join ? builder.operation(DimensionOperation::kPROD, *inputs[0].d[d], *builder.constant(spec.padding / spec.scale / 2))
+                        : builder.constant(1);
         };
         outputs[0].nbDims = 4;
         outputs[0].d[0] = builder.constant(1);
-        outputs[0].d[1] = builder.constant(shape.outputs ? shape.outputs : shape.channels);
-        outputs[0].d[2] = scaled(inputs[0].d[2], shape.outputs ? shape.height / 2 : shape.height, shape.ref_height);
-        outputs[0].d[3] = scaled(inputs[0].d[3], shape.outputs ? shape.width / 2 : shape.width, shape.ref_width);
+        outputs[0].d[1] = builder.constant(join ? spec.outputs : 1);
+        outputs[0].d[2] = side(2);
+        outputs[0].d[3] = side(3);
         return 0;
     }
 
-    bool supportsFormatCombination(int32_t pos, const DynamicPluginTensorDesc* inOut, int32_t, int32_t) noexcept override
+    bool supportsFormatCombination(int32_t pos, const DynamicPluginTensorDesc* inOut, int32_t inputs, int32_t) noexcept override
     {
         const PluginTensorDesc& desc = inOut[pos].desc;
-        if (shape.timed && pos == shape.inputs)
+        if (pos == 0)
             return desc.type == DataType::kFLOAT && desc.format == TensorFormat::kLINEAR;
-        if (shape.outputs && pos != 3)
-            return desc.type == DataType::kHALF && desc.format == (pos == shape.inputs + 2 ? TensorFormat::kHWC8 : TensorFormat::kLINEAR);
-        return desc.type == DataType::kHALF && (desc.format == TensorFormat::kLINEAR || (desc.format == TensorFormat::kHWC8 && desc.dims.d[1] >= 8));
+        const bool pixels = spec.kind == Spec::JOIN ? pos == inputs : pos == 1;
+        return desc.type == DataType::kHALF && desc.format == (pixels ? TensorFormat::kHWC8 : TensorFormat::kLINEAR);
     }
 
     int32_t getNbOutputs() const noexcept override
@@ -109,60 +118,43 @@ public:
         return 1;
     }
 
-    int32_t onShapeChange(const PluginTensorDesc*, int32_t, const PluginTensorDesc* out, int32_t) noexcept override
+    int32_t onShapeChange(const PluginTensorDesc*, int32_t, const PluginTensorDesc*, int32_t) noexcept override
     {
-        const int scale = shape.outputs ? 2 : 1;
-        return fit((int)out[0].dims.d[3] * scale, (int)out[0].dims.d[2] * scale) ? 0 : 1;
-    }
-
-    static Bind bind(const PluginTensorDesc& desc, const void* data)
-    {
-        const int c = (int)desc.dims.d[1], h = (int)desc.dims.d[2], w = (int)desc.dims.d[3];
-        if (desc.format == TensorFormat::kHWC8)
-            return { data, 1, (c + 7) / 8 * 8, w, h, c };
-        return { data, h * w, 1, w, h, c };
+        return 0;
     }
 
     int32_t enqueue(const PluginTensorDesc* inputDesc, const PluginTensorDesc* outputDesc, const void* const* inputs, void* const* outputs, void*,
         cudaStream_t stream) noexcept override
     {
-        if (!device)
-            return 1;
-        Compose args = { };
-        for (int i = 0; i < shape.inputs; i++)
-            args.in[i] = bind(inputDesc[i], inputs[i]);
-        args.out = bind(outputDesc[0], outputs[0]);
-        args.time = shape.timed ? (const float*)inputs[shape.inputs] : nullptr;
-        args.parts = device;
-        args.count = shape.count;
-        args.channels = shape.channels;
-        if (shape.outputs) {
-            const void* kernel = inputs[shape.inputs + 1];
-            void* params[] = { &args, &kernel, &shape.slope };
-            const bool features = shape.channels == 28;
-            const unsigned rows = features ? feature_rows : rgb_rows;
-            const Dim3 grid = { (unsigned)(args.out.w + 15) / 16, (args.out.h + rows - 1) / rows, 1 };
-            return cuda_launch(features ? kernels.join_features : kernels.join_conv, grid, { 32, rows, 1 }, params, 0, stream);
+        // tensorrt also times the steps of a build
+        if (!scene)
+            return 0;
+        if (spec.kind == Spec::JOIN) {
+            const Dims& size = outputDesc[0].dims;
+            const unsigned w = (unsigned)size.d[3], h = (unsigned)size.d[2];
+            Join args = { *scene, inputs[1], outputs[0], (int)w, (int)h, spec.motion, (float)spec.scale, 1.f / spec.scale, spec.slope };
+            void* params[] = { &args };
+            return cuda_launch(kernels.joins[spec.join()], { (w + 15) / 16, (h + 3) / 4, 1 }, { 32, 4, 1 }, params, 0, stream);
         }
-        void* list[] = { &args };
-        const Dim3 block = { 32, 4, 1 }, grid = { (unsigned)(args.out.w + 31) / 32, (unsigned)(args.out.h + 3) / 4, 1 };
-        if (parts[0].kind == FINISH)
-            return cuda_launch(kernels.finish, grid, block, list, 0, stream);
-        if (update && (shape.inputs == 1 || args.in[0].ps == 1)) {
-            args.scale = quad ? 2 : 1;
-            const Dim3 tiles = quad ? Dim3 { (grid.x + 1) / 2, (grid.y + 1) / 2, 1 } : grid;
-            return cuda_launch(kernels.update, tiles, block, list, 0, stream);
+        const Dims& size = inputDesc[1].dims;
+        const unsigned w = (unsigned)size.d[3], h = (unsigned)size.d[2];
+        const Tiles tiles = { inputs[1], (int)w, (int)h, (int)size.d[1], spec.shift };
+        const auto launch = [&](void* kernel, void* args, unsigned wide, unsigned high) {
+            return cuda_launch(
+                kernel, { ((w << spec.shift) + wide - 1) / wide, ((h << spec.shift) + high - 1) / high, 1 }, { 32, 8, 1 }, &args, 0, stream);
+        };
+        if (spec.kind == Spec::FINISH) {
+            Finish args = { *scene, tiles, spec.motion };
+            return launch(kernels.finishes[{ spec.moved, spec.sums_mask }], &args, 256, 16);
         }
-        args.scale = scale;
-        if (paired && args.in[0].ps == 1 && args.in[1].ps == 1 && args.in[2].ps == 1
-            && (shape.channels == 3 || (args.out.ps > 1 && args.time)))
-            return cuda_launch(kernels.pair_warp, grid, block, list, 0, stream);
-        return cuda_launch(shape.simple ? kernels.simple : kernels.compose, grid, block, list, shape.count * sizeof(Part), stream);
+        Spread args = { { }, tiles };
+        std::copy_n(scene->write[spec.moved], PLANES, args.surfaces);
+        return launch(kernels.spread, &args, 32, 8);
     }
 
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override
     {
-        return clone();
+        return new (std::nothrow) Step(spec, attached);
     }
 
     const PluginFieldCollection* getFieldsToSerialize() noexcept override
@@ -171,104 +163,22 @@ public:
     }
 
 private:
-    std::vector<char> spec;
-    Shape shape = { };
-    std::vector<Part> parts;
-    bool paired = false, update = false, quad = false;
-    int scale = 0;
-    Part* device = nullptr;
-    int fitted[2] = { 0, 0 };
-    PluginField field = { };
+    Spec spec;
+    const Scene* scene;
+    PluginField field = PluginField("spec", &spec, PluginFieldType::kINT8, sizeof(Spec));
     PluginFieldCollection fields = { };
-
-    void refresh()
-    {
-        memcpy(&shape, spec.data(), sizeof(shape));
-        field = PluginField("spec", spec.data(), PluginFieldType::kINT8, (int32_t)spec.size());
-        parts.resize(shape.count);
-        memcpy(parts.data(), spec.data() + sizeof(shape), shape.count * sizeof(Part));
-        update = shape.count == 1 && !parts[0].sigmoid && flow_update(parts[0], shape.inputs);
-        paired = paired_warp(parts.data(), shape.count, shape.channels, shape.inputs);
-        scale = paired && shape.channels == 28 ? pyramid_scale(parts.data(), shape.width, shape.height) : 0;
-        if (cuda_malloc((void**)&device, shape.count * sizeof(Part)) == 0 && !fit(shape.width, shape.height)) {
-            cuda_free(device);
-            device = nullptr;
-        }
-    }
-
-    bool fit(int width, int height)
-    {
-        if (!device)
-            return true;
-        if (width == fitted[0] && height == fitted[1])
-            return true;
-        std::vector<Part> moved = parts;
-        for (Part& part : moved) {
-            for (Src& src : part.s) {
-                for (int i = 0; i < 3; i++) {
-                    src.w[i] = src.w[i] * width / shape.width;
-                    src.h[i] = src.h[i] * height / shape.height;
-                }
-                for (int i = 0; i < 2; i++) {
-                    if (src.w[i + 1]) {
-                        src.sx[i] = (float)src.w[i] / src.w[i + 1];
-                        src.sy[i] = (float)src.h[i] / src.h[i + 1];
-                    }
-                }
-            }
-        }
-        // the kernels run in other streams
-        if (cuda_memcpy(device, moved.data(), moved.size() * sizeof(Part), TO_DEVICE, nullptr) || cuda_stream_wait(nullptr))
-            return false;
-        if (update && shape.channels == 4) {
-            const Src& s = moved[0].s[shape.inputs - 1];
-            quad = s.stages == 1 && s.sx[0] == s.sy[0] && (s.sx[0] == 0.25f || s.sx[0] == 0.125f || s.sx[0] == 0.0625f) && width % 2 == 0
-                && height % 2 == 0;
-        }
-        fitted[0] = width;
-        fitted[1] = height;
-        return true;
-    }
 };
 
-std::vector<char> glue_spec(int inputs, bool timed, int channels, int height, int width, int ref_height, int ref_width,
-    const std::vector<Part>& parts, int outputs = 0, float slope = 0)
-{
-    const bool simple = parts.size() == 1 && parts[0].kind == LIN && parts[0].n <= 8 && parts[0].terms > 0 && !parts[0].sigmoid;
-    const Shape shape = { inputs, timed, channels, height, width, (int)parts.size(), simple, ref_height, ref_width, outputs, slope };
-    std::vector<char> spec(sizeof(shape) + parts.size() * sizeof(Part));
-    memcpy(spec.data(), &shape, sizeof(shape));
-    memcpy(spec.data() + sizeof(shape), parts.data(), parts.size() * sizeof(Part));
-    return spec;
-}
-
-struct GlueCreator : IPluginCreatorV3One {
+struct StepCreator : IPluginCreatorV3One {
     PluginFieldCollection names = { 0, nullptr };
 
-    IPluginV3* createPlugin(const char*, const PluginFieldCollection* fc, TensorRTPhase) noexcept override
+    IPluginV3* createPlugin(const char*, const PluginFieldCollection* fields, TensorRTPhase) noexcept override
     {
-        try {
-            if (!fc || fc->nbFields != 1)
-                return nullptr;
-            const char* data = (const char*)fc->fields[0].data;
-            const size_t length = fc->fields[0].length;
-            Shape shape;
-            if (!data || length < sizeof(shape))
-                return nullptr;
-            memcpy(&shape, data, sizeof(shape));
-            const bool sized = shape.inputs > 0 && shape.inputs <= MAX_INPUTS && shape.channels > 0 && shape.width > 0 && shape.height > 0
-                && shape.ref_width > 0 && shape.ref_height > 0;
-            if (shape.outputs
-                && (!shape.timed || shape.inputs != 4
-                    || !((shape.channels == 12 && shape.outputs == 32 && shape.count == 5)
-                        || (shape.channels == 28 && shape.outputs == 16 && shape.count == 8))))
-                return nullptr;
-            if (!sized || shape.count < 1 || length != sizeof(shape) + shape.count * sizeof(Part))
-                return nullptr;
-            return new Glue(std::vector<char>(data, data + length));
-        } catch (...) {
+        if (!fields || fields->nbFields != 1 || !fields->fields[0].data || fields->fields[0].length != sizeof(Spec))
             return nullptr;
-        }
+        Spec spec;
+        memcpy(&spec, fields->fields[0].data, sizeof(spec));
+        return new (std::nothrow) Step(spec);
     }
 
     const PluginFieldCollection* getFieldNames() noexcept override
@@ -281,7 +191,7 @@ struct GlueCreator : IPluginCreatorV3One {
     }
     const char* getPluginVersion() const noexcept override
     {
-        return "4";
+        return "5";
     }
     const char* getPluginNamespace() const noexcept override
     {
@@ -291,7 +201,7 @@ struct GlueCreator : IPluginCreatorV3One {
 
 void register_glue()
 {
-    static GlueCreator creator;
+    static StepCreator creator;
     static std::mutex lock;
     static bool registered = false;
     const std::lock_guard<std::mutex> guard(lock);

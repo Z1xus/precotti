@@ -1,9 +1,10 @@
 #pragma once
 
 #include <algorithm>
-#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
-#include "kernels.h"
 #include "model.h"
 
 namespace {
@@ -14,70 +15,232 @@ enum { ADD, SUB, MUL, DIV, RSUB = 7 };
 struct Leaf {
     int id = -1;
     int c = 0, h = 0, w = 0;
-
-    bool operator==(const Leaf& other) const
-    {
-        return id == other.id;
-    }
 };
 
-inline bool fuse_warp(const std::vector<Leaf>& inputs, const std::vector<Part>& parts, int channels, int w, int h)
-{
-    if (channels == 3 || !paired_warp(parts.data(), (int)parts.size(), channels, (int)inputs.size()) || w % 2 || h % 2)
-        return false;
-    const bool features = channels == 28;
-    for (int i = 0; i < 3; i++) {
-        if (inputs[i].w != w || inputs[i].h != h || inputs[i].c != (i == 1 ? 4 : features ? 7 : 3))
-            return false;
-    }
-    const Src& flow = parts.back().s[0];
-    if (flow.stages || flow.shift || flow.c0 || flow.k != 1)
-        return false;
-    const Src& mask = parts[features ? 5 : 3].s[0];
-    if (!features)
-        return !mask.stages && !mask.shift && !mask.c0 && mask.k == 1 && inputs[3].c == 1 && inputs[3].w == w && inputs[3].h == h;
-    const Src& extra = parts[6].s[0];
-    return inputs[3].c == feature_channels && inputs[3].w * 8 == w && inputs[3].h * 8 == h && mask.stages == 1 && extra.stages == 1 && mask.shift == 2
-        && extra.shift == 2 && mask.c0 == 4 && extra.c0 == 5 && mask.k == 1 && extra.k == 1 && mask.w[0] == extra.w[0] && mask.h[0] == extra.h[0]
-        && mask.w[1] == extra.w[1] && mask.h[1] == extra.h[1];
-}
+// the input of a block: both frames moved by the flow of the blocks before it, and what the last block gave
+struct Glue {
+    std::vector<Leaf> pictures, features;
+    // flow, mask and maybe 8 more channels of each block, a flow counts in pixels of its block
+    std::vector<Leaf> blocks;
+    // the mask is the sum of all blocks, or that of the last one
+    bool sums_mask = false;
+    // the pixels of the picture in a pixel of the input
+    int scale = 1;
+    int channels = 0;
+};
+
+struct Kernel {
+    std::string name;
+    const std::vector<float>& weight;
+    const std::vector<float>& bias;
+    int inputs, outputs, stride;
+    float slope;
+    bool activated;
+};
 
 struct Backend {
-    // the side of the convolutions that replace the deconvolutions, 2 or 3
+    // the side of the kernels that unfold, a tile lies around the pixel of its input with 2 and on it with 3
     int unfolded_side = 2;
+
     virtual ~Backend() = default;
-    virtual Leaf convolution(const std::string& name, const Leaf& input, const std::vector<float>& weight, const std::vector<float>& bias,
-        int outputs, int stride, float slope, bool activated, int shift = 0) = 0;
-    // one step that writes the parts into a new tensor
-    virtual Leaf compose(const std::vector<Leaf>& inputs, const std::vector<Part>& parts, bool timed, int channels, int w, int h) = 0;
+    virtual Leaf convolution(const Leaf& input, const Kernel& kernel) = 0;
+    // a convolution with a stride of 2
+    virtual Leaf join(const Glue& glue, const Kernel& kernel) = 0;
+    // gives the pixels of a tile of 1 << shift pixels as channels
+    virtual Leaf unfold(const Leaf& input, const Kernel& kernel, int shift) = 0;
+    virtual Leaf spread(const Leaf& tiles, int shift) = 0;
+    // the picture between both frames, the last block is still in tiles
+    virtual void finish(const Glue& glue) = 0;
 };
 
-struct View {
-    Leaf leaf;
-    int c0 = 0, shift = 0, stages = 0;
-    int w[3] = { }, h[3] = { };
-};
-
-struct Term {
-    View view;
-    float k = 1;
-};
-
-struct Val;
-using Ref = std::shared_ptr<Val>;
-
-struct Val {
-    enum Kind { LIN, WARP, CONCAT, SIGMOID, WEIGHTED, BLEND } kind = LIN;
-    int n = 0;
+struct Size {
     int w = 0, h = 0;
+
+    bool operator==(const Size& other) const
+    {
+        return w == other.w && h == other.h;
+    }
+
+    bool operator!=(const Size& other) const
+    {
+        return !(*this == other);
+    }
+};
+
+struct Channel;
+
+// a channel of a tensor that is moved by a flow, weighted by a sigmoid and then resized to each of the sizes
+struct Term {
+    int leaf = -1, c = 0;
+    float k = 1;
+    std::vector<Size> sizes;
+    std::vector<Channel> flow, weight;
+};
+
+struct Channel {
     std::vector<Term> terms;
     float bias = 0, time = 0;
-    View image, flow;
-    float k = 1;
-    std::vector<Ref> parts;
-    bool inverted = false;
-    Leaf stored;
+    // 1 for the sigmoid of the sum, -1 for 1 minus the sigmoid
+    int sigmoid = 0;
 };
+
+bool operator==(const Channel& a, const Channel& b);
+
+bool operator==(const Term& a, const Term& b)
+{
+    return a.leaf == b.leaf && a.c == b.c && a.k == b.k && a.sizes == b.sizes && a.flow == b.flow && a.weight == b.weight;
+}
+
+bool operator==(const Channel& a, const Channel& b)
+{
+    return a.bias == b.bias && a.time == b.time && a.sigmoid == b.sigmoid && a.terms.size() == b.terms.size()
+        && std::is_permutation(a.terms.begin(), a.terms.end(), b.terms.begin());
+}
+
+// a constant has no size
+struct Value {
+    Size size;
+    std::vector<Channel> channels;
+
+    int n() const
+    {
+        return (int)channels.size();
+    }
+
+    bool constant() const
+    {
+        return std::all_of(channels.begin(), channels.end(), [](const Channel& c) { return c.terms.empty() && !c.time && !c.sigmoid; });
+    }
+};
+
+Value whole(const Leaf& leaf)
+{
+    Value value;
+    value.size = { leaf.w, leaf.h };
+    for (int c = 0; c < leaf.c; c++) {
+        Term term;
+        term.leaf = leaf.id;
+        term.c = c;
+        term.sizes = { value.size };
+        value.channels.push_back({ { term } });
+    }
+    return value;
+}
+
+Value timestep()
+{
+    Channel channel;
+    channel.time = 1;
+    return { { }, { channel } };
+}
+
+Value crop(const Value& value, int from, int to)
+{
+    return { value.size, { value.channels.begin() + from, value.channels.begin() + to } };
+}
+
+Value concat(const std::vector<Value>& parts)
+{
+    Value result;
+    for (const Value& part : parts) {
+        if (part.size.w && result.size.w && part.size != result.size)
+            throw std::runtime_error("the model joins values of different sizes");
+        if (part.size.w)
+            result.size = part.size;
+        result.channels.insert(result.channels.end(), part.channels.begin(), part.channels.end());
+    }
+    return result;
+}
+
+Value resize(Value value, Size size)
+{
+    if (!value.size.w || value.size == size)
+        return value;
+    value.size = size;
+    for (Channel& channel : value.channels) {
+        if (channel.sigmoid)
+            throw std::runtime_error("the model resizes a sigmoid");
+        for (Term& term : channel.terms)
+            term.sizes.push_back(size);
+    }
+    return value;
+}
+
+Value scaled(Value value, float k, float bias = 0)
+{
+    for (Channel& channel : value.channels) {
+        if (channel.sigmoid) {
+            if (k != -1 || bias != 1)
+                throw std::runtime_error("the model scales a sigmoid");
+            channel.sigmoid = -channel.sigmoid;
+            continue;
+        }
+        if (k == 0)
+            channel.terms.clear();
+        for (Term& term : channel.terms)
+            term.k *= k;
+        channel.bias = channel.bias * k + bias;
+        channel.time *= k;
+    }
+    return value;
+}
+
+Value sum(const Value& a, const Value& b)
+{
+    if (a.n() < b.n())
+        return sum(b, a);
+    if ((b.n() != a.n() && (b.n() != 1 || !b.constant())) || (a.size.w && b.size.w && a.size != b.size))
+        throw std::runtime_error("the model adds values of different sizes");
+    Value result = a;
+    if (!a.size.w)
+        result.size = b.size;
+    for (int c = 0; c < a.n(); c++) {
+        Channel& to = result.channels[c];
+        const Channel& from = b.channels[b.n() == 1 ? 0 : c];
+        if (to.sigmoid || from.sigmoid)
+            throw std::runtime_error("the model adds to a sigmoid");
+        to.terms.insert(to.terms.end(), from.terms.begin(), from.terms.end());
+        to.bias += from.bias;
+        to.time += from.time;
+    }
+    return result;
+}
+
+Value warp(Value image, const Value& flow)
+{
+    if (flow.n() != 2 || flow.size != image.size)
+        throw std::runtime_error("the model moves an image by a flow of another size");
+    for (Channel& channel : image.channels) {
+        for (Term& term : channel.terms) {
+            if (!term.flow.empty() || !term.weight.empty())
+                throw std::runtime_error("the model moves an image twice");
+            term.flow = flow.channels;
+        }
+    }
+    return image;
+}
+
+Value product(const Value& a, const Value& b)
+{
+    const auto factor = [](const Value& value) { return value.constant() || (value.n() == 1 && value.channels[0].sigmoid); };
+    if (factor(a) && !factor(b))
+        return product(b, a);
+    Value result = a;
+    if (b.constant() && (b.n() == 1 || b.n() == a.n())) {
+        for (int c = 0; c < a.n(); c++)
+            result.channels[c] = scaled(crop(a, c, c + 1), b.channels[b.n() == 1 ? 0 : c].bias).channels[0];
+        return result;
+    }
+    if (!factor(b) || a.size != b.size)
+        throw std::runtime_error("the model has a product that is not supported");
+    for (Channel& channel : result.channels) {
+        if (channel.sigmoid || channel.bias || channel.time)
+            throw std::runtime_error("the model has a product that is not supported");
+        for (Term& term : channel.terms)
+            term.weight = b.channels;
+    }
+    return result;
+}
 
 struct Plan {
     int inputs[3] = { };
@@ -195,10 +358,10 @@ struct Lowering {
     Backend& backend;
     const Model& model;
     const Plan& plan;
-    std::vector<Ref> values;
+    std::vector<Value> values;
     std::vector<char> folded;
-    Leaf flow_sum, mask_sum;
-    std::vector<Leaf> flow_inputs, mask_inputs;
+    Size full;
+    std::vector<Leaf> pictures, features, blocks;
 
     Lowering(Backend& backend, const Model& model, const Plan& plan)
         : backend(backend)
@@ -209,302 +372,97 @@ struct Lowering {
     {
     }
 
-    static Ref view_of(const Leaf& leaf, int c0, int n, int shift = 0)
+    const Value& value_of(int blob) const
     {
-        auto value = std::make_shared<Val>();
-        value->n = n;
-        value->w = leaf.w << shift;
-        value->h = leaf.h << shift;
-        Term term;
-        term.view.leaf = leaf;
-        term.view.c0 = c0;
-        term.view.shift = shift;
-        term.view.w[0] = value->w;
-        term.view.h[0] = value->h;
-        value->terms.push_back(term);
-        return value;
-    }
-
-    static Ref altered(const Ref& value)
-    {
-        Ref result = std::make_shared<Val>(*value);
-        result->stored = Leaf();
-        return result;
-    }
-
-    Ref stored(const Ref& value)
-    {
-        return view_of(memory(value), 0, value->n);
-    }
-
-    Ref crop(const Ref& value, int from, int to)
-    {
-        Ref result = altered(value);
-        result->n = to - from;
-        if (value->kind == Val::LIN) {
-            for (Term& term : result->terms)
-                term.view.c0 += from;
-        } else if (value->kind == Val::WARP) {
-            result->image.c0 += from;
-        } else if (value->kind == Val::CONCAT) {
-            result->parts.clear();
-            int at = 0;
-            for (const Ref& part : value->parts) {
-                const int low = std::max(from, at), high = std::min(to, at + part->n);
-                if (low < high)
-                    result->parts.push_back(crop(part, low - at, high - at));
-                at += part->n;
-            }
-            if (result->parts.size() == 1)
-                return result->parts[0];
-        } else {
-            throw std::runtime_error("the model crops a value that is not supported");
-        }
-        return result;
-    }
-
-    bool pure(const Ref& value, bool whole = false)
-    {
-        return value->kind == Val::LIN && value->terms.size() == 1 && value->bias == 0 && value->time == 0 && value->terms[0].view.stages == 0
-            && (!whole || (value->terms[0].k == 1 && value->terms[0].view.shift == 0));
-    }
-
-    Leaf memory(const Ref& value)
-    {
-        if (value->stored.id >= 0)
-            return value->stored;
-        if (pure(value, true) && value->terms[0].view.c0 == 0 && value->terms[0].view.leaf.c == value->n)
-            return value->terms[0].view.leaf;
-        value->stored = compose({ value }, value->w, value->h, value->n);
-        return value->stored;
-    }
-
-    Ref warp(const Ref& image, const Ref& flow)
-    {
-        if (flow->n != 2)
-            throw std::runtime_error("the model moves an image by a flow that is not two channels");
-        auto value = std::make_shared<Val>();
-        value->kind = Val::WARP;
-        value->n = image->n;
-        Ref plain = image;
-        if (pure(image))
-            value->k = image->terms[0].k;
-        else
-            plain = stored(image);
-        value->image = plain->terms[0].view;
-        value->w = plain->w;
-        value->h = plain->h;
-        value->flow = (pure(flow, true) ? flow : stored(flow))->terms[0].view;
-        if (value->flow.w[0] != value->image.w[0] || value->flow.h[0] != value->image.h[0])
-            throw std::runtime_error("the model moves an image by a flow of another size");
-        return value;
-    }
-
-    Ref resize(const Ref& value, int w, int h)
-    {
-        if (value->kind == Val::CONCAT) {
-            Ref result = altered(value);
-            for (Ref& part : result->parts)
-                part = resize(part, w, h);
-            result->w = w;
-            result->h = h;
-            return result;
-        }
-        if (!value->w || (value->w == w && value->h == h))
-            return value;
-        Ref result = altered(value);
-        result->w = w;
-        result->h = h;
-        if (value->kind == Val::WARP && value->w == value->image.w[0] && value->h == value->image.h[0])
-            return result;
-        if (value->kind != Val::LIN)
-            return resize(stored(value), w, h);
-        for (const Term& term : value->terms) {
-            if (term.view.stages == 2)
-                return resize(stored(value), w, h);
-        }
-        for (Term& term : result->terms) {
-            term.view.stages++;
-            term.view.w[term.view.stages] = w;
-            term.view.h[term.view.stages] = h;
-        }
-        return result;
-    }
-
-    Ref scaled(const Ref& value, float k, float bias)
-    {
-        if (value->kind == Val::WARP && bias == 0) {
-            Ref result = altered(value);
-            result->k *= k;
-            return result;
-        }
-        if (value->kind != Val::LIN)
-            return scaled(stored(value), k, bias);
-        Ref result = altered(value);
-        for (Term& term : result->terms)
-            term.k *= k;
-        if (k == 0)
-            result->terms.clear();
-        result->bias = value->bias * k + bias;
-        result->time = value->time * k;
-        return result;
-    }
-
-    Ref sum(const Ref& a, float ka, const Ref& b, float kb)
-    {
-        Ref left = a->kind == Val::LIN ? a : stored(a), right = b->kind == Val::LIN ? b : stored(b);
-        if (left->w && right->w && (left->w != right->w || left->h != right->h))
-            throw std::runtime_error("the model adds values of different sizes");
-        if (left->terms.size() + right->terms.size() > 2) {
-            if (right->terms.size() > 1 || left->terms.size() == 1)
-                right = stored(right);
-            if (left->terms.size() + right->terms.size() > 2)
-                left = stored(left);
-        }
-        Ref result = altered(left);
-        for (Term& term : result->terms)
-            term.k *= ka;
-        for (Term term : right->terms) {
-            term.k *= kb;
-            result->terms.push_back(term);
-        }
-        result->bias = left->bias * ka + right->bias * kb;
-        result->time = left->time * ka + right->time * kb;
-        result->n = std::max(left->n, right->n);
-        // only a constant spreads over the channels
-        if ((!left->terms.empty() && left->n != result->n) || (!right->terms.empty() && right->n != result->n))
-            throw std::runtime_error("the model adds values of different channels");
-        if (!result->w) {
-            result->w = right->w;
-            result->h = right->h;
-        }
-        return result;
-    }
-
-    static Src bind(const View& view, std::vector<Leaf>& inputs, int stages)
-    {
-        Src src = { };
-        const auto at = std::find(inputs.begin(), inputs.end(), view.leaf);
-        src.input = (int)(at - inputs.begin());
-        if (at == inputs.end()) {
-            if (inputs.size() >= MAX_INPUTS)
-                throw std::runtime_error("the model needs more tensors in one step than a step takes");
-            inputs.push_back(view.leaf);
-        }
-        src.c0 = view.c0;
-        src.shuffle = 1 << view.shift;
-        src.shift = view.shift;
-        src.stages = stages;
-        src.k = 1;
-        for (int i = 0; i < 3; i++) {
-            src.w[i] = view.w[i];
-            src.h[i] = view.h[i];
-        }
-        for (int i = 0; i < 2; i++) {
-            if (src.w[i + 1]) {
-                src.sx[i] = (float)src.w[i] / src.w[i + 1];
-                src.sy[i] = (float)src.h[i] / src.h[i + 1];
-            }
-        }
-        return src;
-    }
-
-    static Src bind_image(const View& view, std::vector<Leaf>& inputs, int w, int h, float k)
-    {
-        View sized = view;
-        sized.w[1] = w;
-        sized.h[1] = h;
-        Src src = bind(sized, inputs, 0);
-        src.k = k;
-        return src;
-    }
-
-    static Part part_of(const Ref& value, int at, std::vector<Leaf>& inputs, bool& timed, int w, int h)
-    {
-        Part part = { };
-        part.out_c = at;
-        part.n = value->n;
-        if (value->kind == Val::LIN) {
-            part.kind = LIN;
-            part.terms = (int)value->terms.size();
-            for (size_t i = 0; i < value->terms.size(); i++) {
-                part.s[i] = bind(value->terms[i].view, inputs, value->terms[i].view.stages);
-                part.s[i].k = value->terms[i].k;
-            }
-            part.bias = value->bias;
-            part.time = value->time;
-            timed |= value->time != 0;
-        } else if (value->kind == Val::WARP) {
-            part.kind = WARP;
-            part.s[0] = bind_image(value->image, inputs, w, h, value->k);
-            part.s[1] = bind(value->flow, inputs, 0);
-        } else if (value->kind == Val::SIGMOID) {
-            part = part_of(value->parts[0], at, inputs, timed, w, h);
-            part.sigmoid = 1;
-        } else if (value->kind == Val::BLEND) {
-            part.kind = BLEND;
-            for (int side = 0; side < 2; side++) {
-                const Ref& moved = value->parts[side];
-                part.s[side * 2] = bind_image(moved->image, inputs, w, h, moved->k);
-                part.s[side * 2 + 1] = bind(moved->flow, inputs, 0);
-            }
-            const Ref& mask = value->parts[2];
-            if (mask->terms.size() != 1 || mask->bias != 0 || mask->time != 0 || mask->terms[0].k != 1)
-                throw std::runtime_error("the model blends with a mask that is not supported");
-            part.s[4] = bind(mask->terms[0].view, inputs, mask->terms[0].view.stages);
-        } else {
-            throw std::runtime_error("the model has a value that is not supported");
-        }
-        return part;
-    }
-
-    Leaf compose(const std::vector<Ref>& parts, int w, int h, int channels)
-    {
-        std::vector<Leaf> inputs;
-        std::vector<Part> list;
-        bool timed = false;
-        int at = 0;
-        for (const Ref& value : parts) {
-            list.push_back(part_of(value, at, inputs, timed, w, h));
-            at += value->n;
-        }
-        if (at != channels || !w || !h || inputs.empty())
-            throw std::runtime_error("the model has a value without a size");
-        const Part& part = list.front();
-        if (list.size() == 1 && part.kind == BLEND && paired_warp(list.data(), 1, channels, (int)inputs.size()) && inputs[1] == flow_sum
-            && inputs[3] == mask_sum && flow_inputs.back() == mask_inputs.back() && inputs[0].w == w && inputs[0].h == h && inputs[2].w == w
-            && inputs[2].h == h && inputs[0].c == inputs[2].c && (inputs[0].c == 3 || inputs[0].c == 7) && inputs[3].w == w
-            && inputs[3].h == h && !part.s[4].stages && !part.s[4].shift && !part.s[4].c0) {
-            inputs[1] = flow_inputs[0];
-            inputs[3] = flow_inputs[1];
-            if (mask_inputs.size() == 2)
-                inputs.push_back(mask_inputs[0]);
-            Part finish = { };
-            finish.kind = FINISH;
-            finish.n = 3;
-            return backend.compose(inputs, { finish }, false, channels, w, h);
-        }
-        const Leaf result = backend.compose(inputs, list, timed, channels, w, h);
-        if (list.size() == 1 && flow_update(part, (int)inputs.size()) && !part.s[part.terms - 1].stages && part.s[part.terms - 1].k == 1
-            && (inputs.size() == 1 || inputs[0].c == channels)) {
-            if (channels == 4 && !part.sigmoid && inputs.size() == 2) {
-                flow_sum = result;
-                flow_inputs = inputs;
-            } else if (channels == 1 && part.sigmoid) {
-                mask_sum = result;
-                mask_inputs = inputs;
-            }
-        }
-        return result;
-    }
-
-    Leaf input_of(const Ref& value)
-    {
-        if (!value)
+        if (blob < 0 || !values[blob].n())
             throw std::runtime_error("the model uses a value that is not there");
-        if (value->kind == Val::CONCAT)
-            return compose(value->parts, value->w, value->h, value->n);
-        return memory(value);
+        return values[blob];
+    }
+
+    static Leaf leaf_of(const Value& value)
+    {
+        const std::vector<Term>& terms = value.channels[0].terms;
+        const Leaf leaf = { terms.empty() ? -1 : terms[0].leaf, value.n(), value.size.h, value.size.w };
+        if (!(value.channels == whole(leaf).channels))
+            throw std::runtime_error("the model has a value that is not supported");
+        return leaf;
+    }
+
+    // both pictures and the features of both, moved by the flow of the blocks
+    std::vector<Value> moved(const Glue& glue, const Value& flow) const
+    {
+        std::vector<Value> result;
+        for (const std::vector<Leaf>& frames : { glue.pictures, glue.features }) {
+            for (size_t side = 0; side < frames.size(); side++) {
+                const Value image = whole(frames[side]);
+                result.push_back(glue.blocks.empty() ? image : warp(image, crop(flow, (int)side * 2, (int)side * 2 + 2)));
+            }
+        }
+        return result;
+    }
+
+    // the flow, the mask and the other channels at the size of the picture
+    Value estimate(const Glue& glue) const
+    {
+        Value flow, mask;
+        for (const Leaf& block : glue.blocks) {
+            const Value value = resize(whole(block), full);
+            const Value step = scaled(crop(value, 0, 4), (float)full.w / (float)block.w);
+            flow = flow.n() ? sum(flow, step) : step;
+            mask = glue.sums_mask && mask.n() ? sum(mask, crop(value, 4, 5)) : crop(value, 4, 5);
+        }
+        const Leaf& last = glue.blocks.back();
+        return concat({ flow, mask, crop(resize(whole(last), full), 5, last.c) });
+    }
+
+    Value input_of(const Glue& glue) const
+    {
+        const Size size = { full.w / glue.scale, full.h / glue.scale };
+        if (glue.pictures.size() == 1)
+            return resize(whole(glue.pictures[0]), size);
+        const Value state = glue.blocks.empty() ? Value() : estimate(glue);
+        std::vector<Value> parts = moved(glue, state);
+        parts.push_back(timestep());
+        if (state.n()) {
+            parts.push_back(crop(state, 4, state.n()));
+            parts.push_back(scaled(crop(state, 0, 4), 1 / (float)glue.scale));
+        }
+        return resize(concat(parts), size);
+    }
+
+    Value output_of(const Glue& glue) const
+    {
+        const Value state = estimate(glue);
+        const std::vector<Value> sides = moved(glue, state);
+        Value weight = crop(state, 4, 5);
+        weight.channels[0].sigmoid = 1;
+        return sum(product(sides[0], weight), product(sides[1], scaled(weight, -1, 1)));
+    }
+
+    // the glue that gives the value, or an error
+    template <typename Make> Glue matching(Glue glue, const Value& value, Make make) const
+    {
+        for (bool sums : { false, true }) {
+            glue.sums_mask = sums;
+            const Value made = make(glue);
+            if (made.size == value.size && made.channels == value.channels)
+                return glue;
+        }
+        throw std::runtime_error("the model has an input that is not supported");
+    }
+
+    Value made(const Value& input, const Kernel& kernel)
+    {
+        if (kernel.stride == 1)
+            return whole(backend.convolution(leaf_of(input), kernel));
+        const std::vector<Term>& terms = input.channels[0].terms;
+        const bool stored = !terms.empty() && std::none_of(pictures.begin(), pictures.end(), [&](const Leaf& p) { return p.id == terms[0].leaf; });
+        if (stored)
+            return whole(backend.convolution(leaf_of(input), kernel));
+        Glue glue = { pictures, features, blocks };
+        glue.scale = std::max(1, full.w / std::max(1, input.size.w));
+        glue.channels = input.n();
+        return whole(backend.join(matching(glue, input, [&](const Glue& glue) { return input_of(glue); }), kernel));
     }
 
     int root(int blob) const
@@ -527,8 +485,8 @@ struct Lowering {
         const bool square = layer.integer(1, 0) == 3 && layer.integer(11, 3) == 3 && layer.integer(2, 1) == 1 && layer.integer(12, 1) == 1
             && stride == layer.integer(13, stride) && layer.integer(4, 0) == 1 && layer.integer(14, 1) == 1 && layer.integer(15, 1) == 1
             && layer.integer(16, 1) == 1 && layer.integer(7, 1) == 1 && (stride == 1 || stride == 2);
-        const Leaf input = input_of(values[layer.bottoms[0]]);
-        const int inputs = input.c;
+        const Value& input = value_of(layer.bottoms[0]);
+        const int inputs = input.n();
         const int activation = layer.integer(9, 0);
         if (!square || (activation != 0 && activation != 2) || (int)layer.weight.size() != outputs * inputs * 9)
             throw std::runtime_error("the model has a convolution that is not supported");
@@ -582,10 +540,10 @@ struct Lowering {
                     folded[index] = 1;
             }
             const Layer& relu = model.layers[fused[2]];
-            values[relu.tops[0]] = view_of(backend.convolution(layer.name, input, weight, shifted, outputs, 1, relu.number(0, 0), true), 0, outputs);
+            values[relu.tops[0]] = made(input, { layer.name, weight, shifted, inputs, outputs, 1, relu.number(0, 0), true });
             return;
         }
-        values[layer.tops[0]] = view_of(backend.convolution(layer.name, input, weight, bias, outputs, stride, slope, activation == 2), 0, outputs);
+        values[layer.tops[0]] = made(input, { layer.name, weight, bias, inputs, outputs, stride, slope, activation == 2 });
     }
 
     int used_channels(int blob, int channels) const
@@ -613,7 +571,7 @@ struct Lowering {
         if (!unfoldable(layer))
             throw std::runtime_error("the model has a deconvolution that is not supported");
         int outputs = layer.integer(0, 0);
-        const Leaf input = input_of(values[layer.bottoms[0]]);
+        const Leaf input = leaf_of(value_of(layer.bottoms[0]));
         const int inputs = input.c;
         if ((int)layer.weight.size() != outputs * inputs * 16)
             throw std::runtime_error("the model has a deconvolution that is not supported");
@@ -650,58 +608,16 @@ struct Lowering {
                 }
             }
         }
-        const Leaf leaf = backend.convolution(layer.name, input, weight, bias, outputs * 4, 1, 0, false, shift);
         const int channels = outputs * 4 >> (2 * shift);
+        const Leaf unfolded = backend.unfold(input, { layer.name, weight, bias, inputs, outputs * 4, 1, 0, false }, shift);
+        Leaf spread = { unfolded.id, channels, input.h << shift, input.w << shift };
+        if (!joined || spread.w != full.w || spread.h != full.h)
+            spread = backend.spread(spread, shift);
         if (joined) {
             folded[reader] = 1;
-            values[model.layers[reader].tops[0]] = view_of(leaf, 0, channels, shift);
-        } else {
-            values[top] = view_of(leaf, 0, channels, shift);
+            blocks.push_back(spread);
         }
-    }
-
-    std::vector<int> uses(int blob, int n) const
-    {
-        std::vector<int> count(n, 0);
-        const auto add = [&](const std::vector<int>& more, int from) {
-            for (size_t i = 0; i < more.size(); i++)
-                count[from + i] += more[i];
-        };
-        for (int reader : model.readers[blob]) {
-            const Layer& layer = model.layers[reader];
-            if (layer.is("Split")) {
-                for (int top : layer.tops)
-                    add(uses(top, n), 0);
-            } else if (layer.is("Crop")) {
-                const auto [from, to] = cropped(layer, n);
-                add(uses(layer.tops[0], to - from), from);
-            } else if (layer.is("Slice")) {
-                const std::vector<int> ends = sliced(layer, n);
-                for (size_t top = 0; top < layer.tops.size(); top++)
-                    add(uses(layer.tops[top], ends[top + 1] - ends[top]), ends[top]);
-            } else {
-                for (int& item : count)
-                    item += layer.is("rife.Warp") ? 2 : 1;
-            }
-        }
-        return count;
-    }
-
-    void settle(const Layer& layer)
-    {
-        if (layer.is("Split") || layer.is("Concat") || layer.is("Convolution") || layer.is("Deconvolution"))
-            return;
-        for (int top : layer.tops) {
-            Ref& value = values[top];
-            if (!value || (value->kind != Val::LIN && value->kind != Val::WARP) || (pure(value, true) && value->terms.size() == 1))
-                continue;
-            if (value->w == 0 && value->terms.empty())
-                continue;
-            const std::vector<int> count = uses(top, value->n);
-            const bool shared = std::all_of(count.begin(), count.end(), [](int item) { return item != 1; });
-            if (shared && std::any_of(count.begin(), count.end(), [](int item) { return item > 1; }))
-                value = stored(value);
-        }
+        values[joined ? model.layers[reader].tops[0] : top] = whole(spread);
     }
 
     void walk(bool pair)
@@ -710,75 +626,50 @@ struct Lowering {
             const Layer& layer = model.layers[index];
             if (folded[index] || layer.is("Input") || layer.is("MemoryData") || (pair && plan.frame[index]))
                 continue;
-            bool ready = true;
-            for (int bottom : layer.bottoms)
-                ready = ready && values[bottom];
-            if (!ready) {
-                if (pair)
-                    throw std::runtime_error("the model uses a value that is not there");
+            // the frame pass has only the values of the first picture
+            if (!pair && std::any_of(layer.bottoms.begin(), layer.bottoms.end(), [&](int bottom) { return !values[bottom].n(); }))
                 continue;
-            }
             layer_of((int)index);
-            settle(layer);
         }
     }
 
     void layer_of(int index)
     {
         const Layer& layer = model.layers[index];
-        const auto input = [&](int at) -> const Ref& { return values[layer.bottoms[at]]; };
+        const auto input = [&](int at) -> const Value& { return value_of(layer.bottoms.at(at)); };
+        const int top = layer.tops[0];
         if (layer.is("Split")) {
-            for (int top : layer.tops)
-                values[top] = input(0);
+            const Value value = input(0);
+            for (int copy : layer.tops)
+                values[copy] = value;
         } else if (layer.is("Crop")) {
-            const auto [from, to] = cropped(layer, input(0)->n);
-            values[layer.tops[0]] = crop(input(0), from, to);
+            const auto [from, to] = cropped(layer, input(0).n());
+            values[top] = crop(input(0), from, to);
         } else if (layer.is("Slice")) {
-            const std::vector<int> ends = sliced(layer, input(0)->n);
-            for (size_t top = 0; top < layer.tops.size(); top++)
-                values[layer.tops[top]] = crop(input(0), ends[top], ends[top + 1]);
-        } else if (layer.is("Concat")) {
-            if (layer.integer(0, 0) != 0)
-                throw std::runtime_error("the model has a concat that is not supported");
-            auto value = std::make_shared<Val>();
-            value->kind = Val::CONCAT;
-            for (int bottom : layer.bottoms) {
-                const Ref& part = values[bottom];
-                const std::vector<Ref> list = part->kind == Val::CONCAT ? part->parts : std::vector<Ref> { part };
-                for (const Ref& item : list) {
-                    value->parts.push_back(item);
-                    value->n += item->n;
-                    if (item->w && value->w && (item->w != value->w || item->h != value->h))
-                        throw std::runtime_error("the model joins values of different sizes");
-                    if (item->w) {
-                        value->w = item->w;
-                        value->h = item->h;
-                    }
-                }
-            }
-            values[layer.tops[0]] = value;
-        } else if (layer.is("Interp")) {
-            if (layer.integer(0, 0) != 2 || layer.integer(6, 0) || layer.integer(5, 0))
-                throw std::runtime_error("the model has a resize that is not supported");
-            const Ref& value = input(0);
-            const int w = layer.integer(4, 0) ? layer.integer(4, 0) : (int)((float)value->w * layer.number(2, 1.f));
-            const int h = layer.integer(3, 0) ? layer.integer(3, 0) : (int)((float)value->h * layer.number(1, 1.f));
-            values[layer.tops[0]] = resize(value, w, h);
+            const std::vector<int> ends = sliced(layer, input(0).n());
+            for (size_t part = 0; part < layer.tops.size(); part++)
+                values[layer.tops[part]] = crop(input(0), ends[part], ends[part + 1]);
+        } else if (layer.is("Concat") && layer.integer(0, 0) == 0) {
+            std::vector<Value> parts;
+            for (int bottom : layer.bottoms)
+                parts.push_back(value_of(bottom));
+            values[top] = concat(parts);
+        } else if (layer.is("Interp") && layer.integer(0, 0) == 2 && !layer.integer(6, 0) && !layer.integer(5, 0)) {
+            const Value& value = input(0);
+            const int w = layer.integer(4, 0) ? layer.integer(4, 0) : (int)((float)value.size.w * layer.number(2, 1.f));
+            const int h = layer.integer(3, 0) ? layer.integer(3, 0) : (int)((float)value.size.h * layer.number(1, 1.f));
+            values[top] = resize(value, { w, h });
         } else if (layer.is("BinaryOp")) {
-            binary_op(layer);
-        } else if (layer.is("Eltwise")) {
+            values[top] = layer.integer(1, 0) ? shifted(input(0), layer.integer(0, 0), layer.number(2, 0)) : combined(input(0), layer.integer(0, 0), input(1));
+        } else if (layer.is("Eltwise") && layer.integer(0, 0) == 1) {
             const std::vector<float> factors = layer.array(1);
-            if (layer.integer(0, 0) != 1)
-                throw std::runtime_error("the model has an operation that is not supported");
-            values[layer.tops[0]] = sum(input(0), factors.empty() ? 1.f : factors[0], input(1), factors.empty() ? 1.f : factors[1]);
-        } else if (layer.is("Sigmoid")) {
-            auto value = std::make_shared<Val>();
-            value->kind = Val::SIGMOID;
-            value->n = input(0)->n;
-            value->parts = { input(0) };
-            values[layer.tops[0]] = value;
+            values[top] = sum(scaled(input(0), factors.empty() ? 1.f : factors[0]), scaled(input(1), factors.empty() ? 1.f : factors[1]));
+        } else if (layer.is("Sigmoid") && input(0).n() == 1 && !input(0).channels[0].sigmoid) {
+            Value value = input(0);
+            value.channels[0].sigmoid = 1;
+            values[top] = value;
         } else if (layer.is("rife.Warp")) {
-            values[layer.tops[0]] = warp(input(0), input(1));
+            values[top] = warp(input(0), input(1));
         } else if (layer.is("Convolution")) {
             convolve(index);
         } else if (layer.is("Deconvolution")) {
@@ -788,97 +679,61 @@ struct Lowering {
         }
     }
 
-    void binary_op(const Layer& layer)
+    static Value shifted(const Value& a, int op, float b)
     {
-        const int op = layer.integer(0, 0);
-        const auto input = [&](int at) -> const Ref& { return values[layer.bottoms[at]]; };
-        const int top = layer.tops[0];
-        if (layer.integer(1, 0)) {
-            const float b = layer.number(2, 0);
-            const Ref& a = input(0);
-            if (a->kind == Val::SIGMOID && op == RSUB && b == 1) {
-                values[top] = altered(a);
-                values[top]->inverted = !a->inverted;
-                return;
-            }
-            if (op == ADD || op == SUB)
-                values[top] = scaled(a, 1, op == ADD ? b : -b);
-            else if (op == MUL || op == DIV)
-                values[top] = scaled(a, op == MUL ? b : 1 / b, 0);
-            else if (op == RSUB)
-                values[top] = scaled(a, -1, b);
-            else
-                throw std::runtime_error("the model has an operation that is not supported");
-            return;
+        switch (op) {
+        case ADD:
+            return scaled(a, 1, b);
+        case SUB:
+            return scaled(a, 1, -b);
+        case MUL:
+            return scaled(a, b);
+        case DIV:
+            return scaled(a, 1 / b);
+        case RSUB:
+            return scaled(a, -1, b);
         }
-        const Ref &a = input(0), &b = input(1);
-        if (op == ADD && a->kind == Val::WEIGHTED && b->kind == Val::WEIGHTED) {
-            const Ref &first = a->parts[1]->inverted ? b : a, &second = a->parts[1]->inverted ? a : b;
-            if (first->parts[1]->inverted == second->parts[1]->inverted || first->parts[1]->parts[0] != second->parts[1]->parts[0]
-                || first->n != second->n || first->parts[1]->n != 1 || first->parts[0]->w != second->parts[0]->w
-                || first->parts[0]->h != second->parts[0]->h || first->parts[1]->parts[0]->w != first->parts[0]->w
-                || first->parts[1]->parts[0]->h != first->parts[0]->h)
-                throw std::runtime_error("the model blends in a way that is not supported");
-            auto value = std::make_shared<Val>();
-            value->kind = Val::BLEND;
-            value->n = first->parts[0]->n;
-            value->w = first->parts[0]->w;
-            value->h = first->parts[0]->h;
-            // vulkan takes the sigmoid of the mask sum before it rounds to fp16
-            auto mask = std::make_shared<Val>();
-            mask->kind = Val::SIGMOID;
-            mask->parts = first->parts[1]->parts;
-            mask->n = mask->parts[0]->n;
-            mask->w = mask->parts[0]->w;
-            mask->h = mask->parts[0]->h;
-            value->parts = { first->parts[0], second->parts[0], stored(mask) };
-            values[top] = value;
-        } else if (op == ADD || op == SUB) {
-            values[top] = sum(a, 1, b, op == ADD ? 1.f : -1.f);
-        } else if (op == MUL) {
-            const bool constant = a->kind == Val::LIN && a->terms.empty() && a->time == 0;
-            if (constant || (b->kind == Val::LIN && b->terms.empty() && b->time == 0)) {
-                values[top] = scaled(constant ? b : a, (constant ? a : b)->bias, 0);
-            } else if (a->kind == Val::WARP && b->kind == Val::SIGMOID && a->w == a->image.w[0]) {
-                auto value = std::make_shared<Val>();
-                value->kind = Val::WEIGHTED;
-                value->n = a->n;
-                value->parts = { a, b };
-                values[top] = value;
-            } else {
-                throw std::runtime_error("the model has an operation that is not supported");
-            }
-        } else {
-            throw std::runtime_error("the model has an operation that is not supported");
+        throw std::runtime_error("the model has an operation that is not supported");
+    }
+
+    static Value combined(const Value& a, int op, const Value& b)
+    {
+        switch (op) {
+        case ADD:
+            return sum(a, b);
+        case SUB:
+            return sum(a, scaled(b, -1));
+        case MUL:
+            return product(a, b);
         }
+        throw std::runtime_error("the model has an operation that is not supported");
     }
 
     Leaf frame(const Leaf& picture)
     {
-        values[plan.inputs[0]] = view_of(picture, 0, 3);
+        pictures = { picture };
+        full = { picture.w, picture.h };
+        values[plan.inputs[0]] = whole(picture);
         walk(false);
-        const Ref& features = values[plan.cached[0]];
-        if (!features)
-            throw std::runtime_error("the model has no frame features");
-        return memory(features);
+        return leaf_of(value_of(plan.cached[0]));
     }
 
-    Leaf pair(const Leaf& first, const Leaf& second)
+    void pair(const std::vector<Leaf>& frames, const std::vector<Leaf>& cached)
     {
-        const Leaf pictures[2] = { first, second };
+        pictures = frames;
+        features = cached;
+        full = { frames[0].w, frames[0].h };
         for (int role = 0; role < 2; role++) {
-            values[plan.inputs[role]] = view_of(pictures[role], 0, 3);
-            if (plan.cached[role] >= 0)
-                values[plan.cached[role]] = view_of(pictures[role], 3, plan.features);
+            values[plan.inputs[role]] = whole(frames[role]);
+            if (!cached.empty())
+                values[plan.cached[role]] = whole(cached[role]);
         }
-        values[plan.inputs[2]] = std::make_shared<Val>();
-        values[plan.inputs[2]]->n = 1;
-        values[plan.inputs[2]]->time = 1;
+        values[plan.inputs[2]] = timestep();
         walk(true);
-        const Ref& out = plan.output < 0 ? nullptr : values[plan.output];
-        if (!out || out->n != 3 || out->w != first.w || out->h != first.h)
-            throw std::runtime_error("the model has no output of three channels at the size of the picture");
-        return input_of(out);
+        if (blocks.empty() || blocks.back().w != full.w || blocks.back().h != full.h)
+            throw std::runtime_error("the model has no output at the size of the picture");
+        const Glue glue = matching({ pictures, { }, blocks }, value_of(plan.output), [&](const Glue& glue) { return output_of(glue); });
+        backend.finish(glue);
     }
 };
 

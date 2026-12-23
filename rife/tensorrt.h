@@ -7,8 +7,10 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #if _WIN32
@@ -75,6 +77,28 @@ struct Logger : ILogger {
     }
 } logger;
 
+// the structs of the cuda runtime for textures
+struct ChannelFormat {
+    int bits[4];
+    int kind;
+};
+
+struct ArrayResource {
+    int type;
+    void* array;
+    uint8_t rest[128];
+};
+
+struct TextureFormat {
+    int address[3], filter, read, srgb;
+    float border[4];
+    int normalized;
+    unsigned anisotropy;
+    int mipmap_filter;
+    float mipmap[3];
+    int unoptimized, seamless;
+};
+
 // tensorrt and cuda are loaded at run time, so the build needs the headers only
 int32_t (*library_version)();
 void* (*create_builder)(void*, int32_t);
@@ -97,6 +121,13 @@ int (*cuda_event_record)(cudaEvent_t, cudaStream_t);
 int (*cuda_event_wait)(cudaEvent_t);
 int (*cuda_event_destroy)(cudaEvent_t);
 int (*cuda_stream_wait_event)(cudaStream_t, cudaEvent_t, unsigned);
+int (*cuda_array_create)(void**, const ChannelFormat*, size_t, size_t, unsigned);
+int (*cuda_array_free)(void*);
+int (*cuda_array_copy)(void*, size_t, size_t, const void*, size_t, size_t, size_t, int, cudaStream_t);
+int (*cuda_texture_create)(unsigned long long*, const ArrayResource*, const TextureFormat*, const void*);
+int (*cuda_texture_destroy)(unsigned long long);
+int (*cuda_surface_create)(unsigned long long*, const ArrayResource*);
+int (*cuda_surface_destroy)(unsigned long long);
 int (*cuda_library_load)(void**, const void*, void*, void**, unsigned, void**, unsigned*, unsigned);
 int (*cuda_library_kernel)(void**, void*, const char*);
 IPluginRegistry* (*plugin_registry)();
@@ -106,19 +137,19 @@ struct Dim3 {
 };
 int (*cuda_launch)(const void*, Dim3, Dim3, void**, size_t, cudaStream_t);
 
+// the numbers of one of JOINS
+using JoinKind = std::tuple<int, int, int, int>;
+
 struct Kernels {
-    void* finish = nullptr;
-    void* update = nullptr;
-    void* pair_warp = nullptr;
-    void* join_conv = nullptr;
-    void* join_features = nullptr;
-    void* compose = nullptr;
-    void* simple = nullptr;
-    void* yuv_in = nullptr;
-    void* yuv_out = nullptr;
+    void* spread = nullptr;
+    std::map<JoinKind, void*> joins;
+    std::map<std::pair<int, bool>, void*> finishes;
 } kernels;
 
 const int TO_DEVICE = 1, TO_HOST = 2;
+const int UNSIGNED = 1, FLOAT = 2;
+const int CLAMP = 1, LINEAR = 1, AS_FLOAT = 1;
+const unsigned WRITABLE = 2;
 const unsigned NON_BLOCKING = 1, BLOCKING_SYNC = 1, DISABLE_TIMING = 2;
 
 #define NAME_(text) #text
@@ -250,21 +281,26 @@ bool load_libraries()
         && bind(cuda_stream_wait, cuda, "cudaStreamSynchronize") && bind(cuda_event_create, cuda, "cudaEventCreateWithFlags")
         && bind(cuda_event_record, cuda, "cudaEventRecord") && bind(cuda_event_wait, cuda, "cudaEventSynchronize")
         && bind(cuda_event_destroy, cuda, "cudaEventDestroy") && bind(cuda_stream_wait_event, cuda, "cudaStreamWaitEvent")
+        && bind(cuda_array_create, cuda, "cudaMallocArray") && bind(cuda_array_free, cuda, "cudaFreeArray")
+        && bind(cuda_array_copy, cuda, "cudaMemcpy2DToArrayAsync") && bind(cuda_texture_create, cuda, "cudaCreateTextureObject")
+        && bind(cuda_texture_destroy, cuda, "cudaDestroyTextureObject") && bind(cuda_surface_create, cuda, "cudaCreateSurfaceObject")
+        && bind(cuda_surface_destroy, cuda, "cudaDestroySurfaceObject")
         && bind(cuda_library_load, cuda, "cudaLibraryLoadData") && bind(cuda_library_kernel, cuda, "cudaLibraryGetKernel")
         && bind(cuda_launch, cuda, "cudaLaunchKernel");
     if (loaded) {
         // the first call makes the context
         void* library = nullptr;
         loaded = cuda_ok(cuda_free(nullptr)) && cuda_ok(cuda_library_load(&library, kernels_ptx, nullptr, nullptr, 0, nullptr, nullptr, 0))
-            && cuda_ok(cuda_library_kernel(&kernels.compose, library, "compose"))
-            && cuda_ok(cuda_library_kernel(&kernels.simple, library, "simple"))
-            && cuda_ok(cuda_library_kernel(&kernels.join_features, library, "join_features"))
-            && cuda_ok(cuda_library_kernel(&kernels.join_conv, library, "join_conv"))
-            && cuda_ok(cuda_library_kernel(&kernels.finish, library, "finish"))
-            && cuda_ok(cuda_library_kernel(&kernels.update, library, "update"))
-            && cuda_ok(cuda_library_kernel(&kernels.pair_warp, library, "pair_warp"))
-            && cuda_ok(cuda_library_kernel(&kernels.yuv_in, library, "yuv_in"))
-            && cuda_ok(cuda_library_kernel(&kernels.yuv_out, library, "yuv_out"));
+            && cuda_ok(cuda_library_kernel(&kernels.spread, library, "spread"));
+#define JOIN(PACKS, BLOCKS, MOVED, SAMPLES) \
+    loaded = loaded                         \
+        && cuda_ok(cuda_library_kernel(     \
+            &kernels.joins[{ PACKS, BLOCKS, MOVED, SAMPLES }], library, "join_" #PACKS "_" #BLOCKS "_" #MOVED "_" #SAMPLES));
+        JOINS(JOIN)
+#undef JOIN
+#define FINISH(MOVED, SUMS) loaded = loaded && cuda_ok(cuda_library_kernel(&kernels.finishes[{ MOVED, SUMS }], library, "finish_" #MOVED "_" #SUMS));
+        FINISHES(FINISH)
+#undef FINISH
     }
     return loaded;
 }

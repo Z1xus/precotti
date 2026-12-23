@@ -89,7 +89,7 @@ foreach(file flownet.param flownet.bin)
     endif()
 endforeach()
 
-foreach(name yuv_in yuv_out compose conv join)
+foreach(name conv glue join fill spread finish)
     set(header ${CMAKE_CURRENT_BINARY_DIR}/${name}.comp.hex.h)
     add_custom_command(
         OUTPUT ${header}
@@ -118,7 +118,7 @@ if(NOT APPLE)
         OUTPUT ${ptx}
         COMMAND ${CLANG} -x cuda --cuda-device-only --cuda-gpu-arch=sm_75 -nocudainc -nocudalib -Xclang -target-feature -Xclang +ptx70 -O3 -S
             -o ${ptx} ${CMAKE_CURRENT_SOURCE_DIR}/kernels.cu
-        DEPENDS kernels.cu kernels.h
+        DEPENDS kernels.cu kernels.h color.h
         VERBATIM)
     add_custom_command(
         OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/kernels.ptx.h

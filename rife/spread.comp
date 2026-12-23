@@ -1,0 +1,41 @@
+layout(binding = 0) readonly buffer Tiles { sfp tiles[]; };
+layout(binding = 1, rgba16f) writeonly uniform image2D first;
+#if CHANNELS > 4
+layout(binding = 2, r16f) writeonly uniform image2D mask;
+#endif
+#if CHANNELS > 5
+layout(binding = 3, rgba16f) writeonly uniform image2D extra0;
+layout(binding = 4, rgba16f) writeonly uniform image2D extra1;
+#endif
+layout(push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int pitch;
+    int cstep;
+} p;
+
+void main()
+{
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    if (pos.x >= p.w || pos.y >= p.h)
+        return;
+    // the tile of a pixel of the net lies around it
+    const int side = 1 << SHIFT;
+    ivec2 cell = (pos + side / 2) >> SHIFT, inside = pos & (side - 1);
+    float value[CHANNELS];
+    [[unroll]]
+    for (int c = 0; c < CHANNELS; c++)
+    {
+        uint channel = uint((c * side + inside.y) * side + inside.x);
+        value[c] = float(buffer_ld1(tiles, ((channel / PACK) * p.cstep + cell.y * p.pitch + cell.x + PACK / 16) * PACK + channel % PACK));
+    }
+    imageStore(first, pos, vec4(value[0], value[1], value[2], value[3]));
+#if CHANNELS > 4
+    imageStore(mask, pos, vec4(value[4]));
+#endif
+#if CHANNELS > 5
+    imageStore(extra0, pos, vec4(value[5], value[6], value[7], value[8]));
+    imageStore(extra1, pos, vec4(value[9], value[10], value[11], value[12]));
+#endif
+}

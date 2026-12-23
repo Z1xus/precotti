@@ -1,0 +1,24 @@
+#if CHANNELS % 4
+layout(binding = OUTPUT) writeonly buffer Output { sfp dst[]; };
+#else
+layout(binding = OUTPUT) writeonly buffer Output { sfpvec4 dst[]; };
+#endif
+
+void main()
+{
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    if (pos.x >= p.w || pos.y >= p.h)
+        return;
+    vec4 packs[PACKS];
+    glue(pos, packs);
+    int at = pos.y * p.w + pos.x;
+#if CHANNELS % 4
+    [[unroll]]
+    for (int c = 0; c < CHANNELS; c++)
+        buffer_st1(dst, c * p.cstep + at, afp(packs[c >> 2][c & 3]));
+#else
+    [[unroll]]
+    for (int c = 0; c < PACKS; c++)
+        buffer_st4(dst, c * p.cstep + at, afpvec4(packs[c]));
+#endif
+}
