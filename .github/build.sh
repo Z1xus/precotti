@@ -153,7 +153,7 @@ export LC_ALL=C
 rife_dir="$work/rife-$target"
 cmake -S rife -B "$rife_dir" -G Ninja -U FETCHCONTENT_FULLY_DISCONNECTED ${cmake_args[@]+"${cmake_args[@]}"}
 cmake --build "$rife_dir"
-cp -r "$rife_dir/models/rife-v4.6" "$output/bin/rife/"
+cp -r "$rife_dir/models/rife-v4.26" "$output/bin/rife/"
 cp "$rife_dir/${prefix}interpolini_rife$suffix" "$output/bin/"
 cp "$rife_dir/source/LICENSE" "$output/licenses/rife-ncnn-vulkan.txt"
 cp "$rife_dir/_deps/ncnn-src/LICENSE.txt" "$output/licenses/ncnn.txt"
