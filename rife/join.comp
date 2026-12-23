@@ -4,6 +4,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_cooperative_matrix : require
 
 layout(binding = 0) readonly buffer First { float16_t a[]; };
@@ -18,15 +19,16 @@ layout(push_constant) uniform parameter
     int h;
     int cs;
     int fs;
+    int opitch;
     int os;
     float slope;
     float time;
 } p;
 
+// 1 pack for a picture, 3 or 7 for two moved pictures without or with features
 layout(constant_id = 0) const int PACKS = 7;
-layout(constant_id = 1) const int OC = 16;
-#define NN (OC / 16)
-#define ROW gl_CooperativeMatrixLayoutRowMajor
+layout(constant_id = 1) const int BLOCKS = 1;
+#define ORDER gl_CooperativeMatrixLayoutRowMajor
 #define ACC coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define PATCH (33 * 9)
 shared f16vec4 pixels[PACKS * PATCH];
@@ -58,6 +60,12 @@ void fetch(int j, ivec2 pos)
             pixels[j + k * PATCH] = f16vec4(0.0);
         return;
     }
+    if (PACKS == 1)
+    {
+        int at = pos.y * p.w + pos.x;
+        pixels[j] = f16vec4(a[at], a[at + p.cs], a[at + 2 * p.cs], 0.0);
+        return;
+    }
     f16vec4 f = flow[pos.y * p.w + pos.x];
     float u[7], v[7];
     sample_frame(false, vec2(pos) + vec2(f.xy), u);
@@ -81,7 +89,7 @@ void fetch(int j, ivec2 pos)
     for (int k = 0; k < 4; k++)
     {
         ivec2 z = min(base + ivec2(k & 1, k >> 1), ivec2(p.w / 2 - 1, p.h / 2 - 1));
-        int at = ((z.y & 3) * p.fs + ((z.y + 2) >> 2) * (p.w / 8 + 1) + ((z.x + 2) >> 2)) * 4 + (z.x & 3);
+        int at = (((z.y + 2) >> 2) * ((p.w / 8 + 32) / 16 * 16) + ((z.x + 2) >> 2) + 1) * 16 + (z.y & 3) * 4 + (z.x & 3);
         float weight = ((k & 1) == 0 ? 1.0 - t.x : t.x) * (k < 2 ? 1.0 - t.y : t.y);
         [[unroll]]
         for (int i = 0; i < 9; i++)
@@ -99,10 +107,10 @@ void main()
     for (int j = int(gl_LocalInvocationIndex); j < PATCH; j += 128)
         fetch(j, origin * 2 - 1 + ivec2(j % 33, j / 33));
     barrier();
-    ACC sum[NN];
+    ACC sum[BLOCKS];
     [[unroll]]
-    for (int i = 0; i < NN; i++)
-        coopMatLoad(sum[i], weights, i * 4, 0, ROW);
+    for (int i = 0; i < BLOCKS; i++)
+        coopMatLoad(sum[i], weights, i * 4, 0, ORDER);
     int slot = row * 16 * 6;
     for (int k = 0; k < PACKS * 9; k += 4)
     {
@@ -116,31 +124,33 @@ void main()
         }
         subgroupBarrier();
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> left;
-        coopMatLoad(left, cells, slot, 6, ROW);
+        coopMatLoad(left, cells, slot, 6, ORDER);
         [[unroll]]
-        for (int i = 0; i < NN; i++)
+        for (int i = 0; i < BLOCKS; i++)
         {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> right;
-            coopMatLoad(right, weights, OC / 4 + k * OC + i * 4, OC / 4, ROW);
+            coopMatLoad(right, weights, BLOCKS * (4 + k * 16) + i * 4, BLOCKS * 4, ORDER);
             sum[i] = coopMatMulAdd(left, right, sum[i]);
         }
         subgroupBarrier();
     }
-    int x = origin.x + (lane & 15), y = origin.y + row;
+    const int width = p.w / 2;
+    if (origin.x >= width || origin.y + row >= p.h / 2)
+        return;
     [[unroll]]
-    for (int i = 0; i < NN; i++)
+    for (int i = 0; i < BLOCKS; i++)
     {
-        coopMatStore(sum[i], cells, slot, 6, ROW);
-        subgroupBarrier();
-        if (x < p.w / 2 && y < p.h / 2)
+        [[unroll]]
+        for (int e = 0; e < sum[i].length(); e++)
+            sum[i][e] = sum[i][e] < float16_t(0) ? sum[i][e] * float16_t(p.slope) : sum[i][e];
+        const int at = i * p.os + (origin.y + row) * p.opitch;
+        coopMatStore(sum[i], dst, (at + origin.x + 1) * 4, 4, ORDER);
+        if (origin.x + 16 >= width)
         {
-            for (int j = lane >> 4; j < 4; j += 2)
-            {
-                uvec2 bits = cells[slot + (lane & 15) * 6 + j];
-                f16vec4 v = f16vec4(unpackHalf2x16(bits.x), unpackHalf2x16(bits.y));
-                dst[(i * 4 + j) * p.os + y * (p.w / 2) + x] = mix(v, v * float16_t(p.slope), lessThan(v, f16vec4(0.0)));
-            }
+            memoryBarrierBuffer();
+            subgroupBarrier();
+            if (lane < 8)
+                dst[(at + (lane < 4 ? 0 : width + 1)) * 4 + lane % 4] = f16vec4(0);
         }
-        subgroupBarrier();
     }
 }

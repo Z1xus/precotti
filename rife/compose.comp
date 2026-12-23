@@ -54,7 +54,8 @@ layout (std430, binding = 13) readonly buffer part_blob { Part parts[]; };
 
 layout (push_constant) uniform parameter
 {
-    // the step of each input and of the output between two channels, doubled, plus one when a pack holds four channels
+    // the step of each input and of the output between two packs of channels, times four, plus the layout: 0 for packs of one channel,
+    // 1 for four and 2 for 16 with a pixel of zeros at both ends of a row
     int m0;
     int m1;
     int m2;
@@ -102,8 +103,15 @@ shared float tile[8][128];
     }
 #endif
 
-// where channel q of a pixel lies in a tensor, a pack holds four channels
-#define AT(M, q, pixel) (((M) & 1) != 0 ? ((((q) >> 2) * ((M) >> 1) + (pixel)) * 4 + ((q) & 3)) : ((q) * ((M) >> 1) + (pixel)))
+// where channel q of a pixel lies in a tensor
+#define PACKED(M, q, pixel, bits) ((((q) >> bits) * ((M) >> 2) + (pixel)) << bits) + ((q) & ((1 << bits) - 1))
+#ifdef WIDE
+#define AT(M, q, pixel) (((M) & 3) == 2 ? PACKED(M, q, pixel, 4) : ((M) & 3) == 1 ? PACKED(M, q, pixel, 2) : PACKED(M, q, pixel, 0))
+// the pixels from one row of a wide tensor to the next
+#define PITCH(w) (((w) + 31) / 16 * 16)
+#else
+#define AT(M, q, pixel) (((M) & 3) != 0 ? PACKED(M, q, pixel, 2) : PACKED(M, q, pixel, 0))
+#endif
 
 // rounds to fp16, the or with zero keeps the compiler from dropping the rounding
 float stored(float v)
@@ -150,9 +158,26 @@ Tap pick(int x, float scale, int size)
 
 int location(Src s, int x, int y)
 {
+    if (s.shift == 0)
+        return y * s.w[0] + x;
+    // the output of a deconvolution, its cells hold shuffled pixels
     const int offset = s.shuffle / 2;
-    const int pitch = (s.w[0] >> s.shift) + int(s.shift != 0);
-    return ((y + offset) >> s.shift) * pitch + ((x + offset) >> s.shift);
+    const int width = (s.w[0] >> s.shift) + 1;
+#ifdef WIDE
+    return ((y + offset) >> s.shift) * PITCH(width) + ((x + offset) >> s.shift) + 1;
+#else
+    return ((y + offset) >> s.shift) * width + ((x + offset) >> s.shift);
+#endif
+}
+
+// the first channel of a pixel in the output of a deconvolution that holds blocks of 4x4 pixels
+int phase(int x, int y, int width, int cs)
+{
+#ifdef WIDE
+    return (((y + 2) >> 2) * PITCH(width / 4 + 1) + ((x + 2) >> 2) + 1) * 16 + (y & 3) * 4 + (x & 3);
+#else
+    return ((y & 3) * cs + ((y + 2) >> 2) * (width / 4 + 1) + ((x + 2) >> 2)) * 4 + (x & 3);
+#endif
 }
 
 void gather(Src s, int x, int y, float weight, int lo, int count, inout float acc[8])
@@ -369,7 +394,7 @@ void sample_image(bool second, vec2 pos, out vec3 values)
     vec2 t = pos - vec2(a);
     for (int i = 0; i < 3; i++)
     {
-        int base = i * ((second ? p.m2 : p.m0) >> 1);
+        int base = i * ((second ? p.m2 : p.m0) >> 2);
         int l = base + a.y * w, r = base + b.y * w;
         float ul = second ? float(in2[l + a.x]) : float(in0[l + a.x]);
         float ur = second ? float(in2[l + b.x]) : float(in0[l + b.x]);
@@ -381,8 +406,8 @@ void sample_image(bool second, vec2 pos, out vec3 values)
 
 void finish(int x, int y, int pixel, int stride)
 {
-    int cs = p.m3 >> 1;
-    int pos = ((y & 3) * cs + ((y + 2) >> 2) * ((p.outw >> 2) + 1) + ((x + 2) >> 2)) * 4 + (x & 3);
+    int cs = p.m3 >> 2;
+    int pos = phase(x, y, p.outw, cs);
     vec4 f;
     for (int i = 0; i < 4; i++)
         f[i] = stored(float(in1[pixel * 4 + i]) + float(in3[pos + i * 16 * cs]));
@@ -404,38 +429,32 @@ void finish(int x, int y, int pixel, int stride)
 #endif
 
 #ifdef UPDATE
-int phase(int x, int y, int pitch, int cs)
-{
-    return (((NCH == 1 ? 16 : 0) + (y & 3)) * cs + ((y + 2) >> 2) * pitch + ((x + 2) >> 2)) * 4 + (x & 3);
-}
-
 void update_flow(int x, int y, int pixel)
 {
     const bool prev = parts[0].terms == 2;
     const Src s = parts[0].s[prev ? 1 : 0];
-    const int pitch = (s.w[0] >> 2) + 1;
-    const int cs = (prev ? p.m1 : p.m0) >> 1;
+    const int cs = (prev ? p.m1 : p.m0) >> 2;
     int pos[4];
     vec4 k;
     if (s.stages == 0)
     {
-        pos[0] = phase(x, y, pitch, cs);
+        pos[0] = phase(x, y, s.w[0], cs);
         k.x = s.k;
     }
     else
     {
         Tap tx = pick(x, s.sx[0], s.w[0]), ty = pick(y, s.sy[0], s.h[0]);
-        pos[0] = phase(tx.a, ty.a, pitch, cs);
-        pos[1] = phase(tx.b, ty.a, pitch, cs);
-        pos[2] = phase(tx.a, ty.b, pitch, cs);
-        pos[3] = phase(tx.b, ty.b, pitch, cs);
+        pos[0] = phase(tx.a, ty.a, s.w[0], cs);
+        pos[1] = phase(tx.b, ty.a, s.w[0], cs);
+        pos[2] = phase(tx.a, ty.b, s.w[0], cs);
+        pos[3] = phase(tx.b, ty.b, s.w[0], cs);
         k = s.k * vec4(1.0 - tx.f, tx.f, 1.0 - tx.f, tx.f) * vec4(1.0 - ty.f, 1.0 - ty.f, ty.f, ty.f);
     }
     vec4 result;
     for (int c = 0; c < NCH; c++)
     {
         float a = prev ? float(in0[pixel * NCH + c]) : 0.0;
-        int offset = c * 16 * cs;
+        int offset = (NCH == 1 ? 4 : c) * 16 * cs;
         float v = (prev ? float(in1[pos[0] + offset]) : float(in0[pos[0] + offset])) * k.x;
         if (s.stages != 0)
         {
@@ -457,14 +476,14 @@ void update_flow(int x, int y, int pixel)
 #ifdef PYRAMID
 void pyramid(int x, int y, out float mask, out float features[8])
 {
-    int cs = p.m3 >> 1;
+    int cs = p.m3 >> 2;
     Tap tx = pick(x, 0.5, p.outw / 2), ty = pick(y, 0.5, p.outh / 2);
     int pos[4];
     for (int j = 0; j < 4; j++)
     {
         int px = (j & 1) == 0 ? tx.a : tx.b;
         int py = (j & 2) == 0 ? ty.a : ty.b;
-        pos[j] = ((py & 3) * cs + ((py + 2) >> 2) * ((p.outw >> 3) + 1) + ((px + 2) >> 2)) * 4 + (px & 3) + 64 * cs;
+        pos[j] = phase(px, py, p.outw / 2, cs) + 64 * cs;
     }
     float d = 0.25 / parts[0].s[0].sx[0];
     for (int i = 0; i < 9; i++)
@@ -490,6 +509,20 @@ void pyramid(int x, int y, out float mask, out float features[8])
         features[i] *= 0.25;
 }
 #endif
+
+// writes four channels of a pixel
+void put(int pack, int pixel, vec4 value)
+{
+    const int stride = p.om >> 2;
+#ifdef WIDE
+    if ((p.om & 3) == 2)
+    {
+        out_data[((pack >> 2) * stride + pixel) * 4 + (pack & 3)] = sfpvec4(value);
+        return;
+    }
+#endif
+    out_data[pack * stride + pixel] = sfpvec4(value);
+}
 
 #ifdef PAIRED
 void paired(int x, int y, int pixel, int stride)
@@ -526,18 +559,21 @@ void paired(int x, int y, int pixel, int stride)
         add(parts[6].s[0], x, y, 0, 8, features);
 #endif
     add(parts[NCH == 28 ? 7 : 4].s[0], x, y, 0, 4, flow);
-    out_data[pixel] = sfpvec4(a[0], a[1], a[2], b[0]);
+    put(0, pixel, vec4(a[0], a[1], a[2], b[0]));
     if (NCH == 28)
     {
-        out_data[stride + pixel] = sfpvec4(b[1], b[2], a[3], a[4]);
-        out_data[2 * stride + pixel] = sfpvec4(a[5], a[6], b[3], b[4]);
-        out_data[3 * stride + pixel] = sfpvec4(b[5], b[6], p.time, m[0]);
-        out_data[4 * stride + pixel] = sfpvec4(features[0], features[1], features[2], features[3]);
-        out_data[5 * stride + pixel] = sfpvec4(features[4], features[5], features[6], features[7]);
+        put(1, pixel, vec4(b[1], b[2], a[3], a[4]));
+        put(2, pixel, vec4(a[5], a[6], b[3], b[4]));
+        put(3, pixel, vec4(b[5], b[6], p.time, m[0]));
+        put(4, pixel, vec4(features[0], features[1], features[2], features[3]));
+        put(5, pixel, vec4(features[4], features[5], features[6], features[7]));
     }
     else
-        out_data[stride + pixel] = sfpvec4(b[1], b[2], p.time, m[0]);
-    out_data[(NCH == 28 ? 6 : 2) * stride + pixel] = sfpvec4(flow[0], flow[1], flow[2], flow[3]);
+        put(1, pixel, vec4(b[1], b[2], p.time, m[0]));
+    put(NCH == 28 ? 6 : 2, pixel, vec4(flow[0], flow[1], flow[2], flow[3]));
+#ifdef WIDE
+    put(NCH == 28 ? 7 : 3, pixel, vec4(0.0));
+#endif
 }
 #endif
 
@@ -550,8 +586,16 @@ void main()
         return;
 
     const int slot = int(gl_LocalInvocationIndex);
+    const int stride = p.om >> 2;
+#ifdef WIDE
+    const bool wide = (p.om & 3) == 2;
+    const int row = y * (wide ? PITCH(p.outw) : p.outw);
+    const int pixel = row + x + int(wide);
+    const int channels = wide ? (p.channels + 15) / 16 * 16 : p.channels;
+#else
     const int pixel = y * p.outw + x;
-    const int stride = p.om >> 1;
+    const int channels = p.channels;
+#endif
 
 #ifdef FINISH
     finish(x, y, pixel, stride);
@@ -567,7 +611,7 @@ void main()
         for (int t = 0; t < parts[0].terms; t++)
             add_all(parts[0].s[t], x, y, acc);
         const float constant = parts[0].bias + parts[0].time * p.time;
-        if ((p.om & 1) == 0)
+        if ((p.om & 3) == 0)
         {
             for (int i = 0; i < NCH; i++)
             {
@@ -580,12 +624,12 @@ void main()
             for (int k = 0; k < 2; k++)
             {
                 if (k * 4 < NCH)
-                    out_data[k * stride + pixel] = sfpvec4(acc[k * 4] + constant, acc[k * 4 + 1] + constant, acc[k * 4 + 2] + constant, acc[k * 4 + 3] + constant);
+                    put(k, pixel, vec4(acc[k * 4] + constant, acc[k * 4 + 1] + constant, acc[k * 4 + 2] + constant, acc[k * 4 + 3] + constant));
             }
         }
     }
 #else
-    for (int base = 0; base < p.channels; base += 8)
+    for (int base = 0; base < channels; base += 8)
     {
         for (int i = 0; i < 8; i++)
             tile[i][slot] = 0.0;
@@ -659,7 +703,7 @@ void main()
                 }
             }
         }
-        if ((p.om & 1) == 0)
+        if ((p.om & 3) == 0)
         {
             for (int i = 0; i < 8; i++)
             {
@@ -674,10 +718,17 @@ void main()
         {
             for (int k = 0; k < 2; k++)
             {
-                if (base + k * 4 < p.channels)
-                    out_data[((base >> 2) + k) * stride + pixel] = sfpvec4(tile[k * 4][slot], tile[k * 4 + 1][slot], tile[k * 4 + 2][slot], tile[k * 4 + 3][slot]);
+                if (base + k * 4 < channels)
+                    put((base >> 2) + k, pixel, vec4(tile[k * 4][slot], tile[k * 4 + 1][slot], tile[k * 4 + 2][slot], tile[k * 4 + 3][slot]));
             }
         }
+    }
+#endif
+#ifdef WIDE
+    if (wide && (x == 0 || x == p.outw - 1))
+    {
+        for (int pack = 0; pack < channels / 4; pack++)
+            put(pack, row + (x == 0 ? 0 : p.outw + 1), vec4(0.0));
     }
 #endif
 }
