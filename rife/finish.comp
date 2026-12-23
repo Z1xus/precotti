@@ -28,6 +28,11 @@ uint packed(float value, int at)
 void main()
 {
     ivec2 block = ivec2(gl_GlobalInvocationID.xy), origin = block * ivec2(WIDTH, STEP);
+#if TILED && PACK == 4
+    // the last group reaches past the tiles
+    if (origin.x >= (p.pitch - 1) * 4)
+        return;
+#endif
     vec4 flow[SPAN];
     float weight[SPAN];
     [[unroll]]

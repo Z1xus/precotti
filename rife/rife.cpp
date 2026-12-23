@@ -306,6 +306,7 @@ struct Rife : YuvLayout {
         }
         for (const auto& slot : slots) {
             slot->blobs.clear();
+            slot->blobs.peak = 0;
             slot->textures.clear();
             slot->textures_size = 0;
             slot->download.reset();
