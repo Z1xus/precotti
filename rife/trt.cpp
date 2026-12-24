@@ -225,7 +225,7 @@ struct Frame {
 struct Slot {
     IExecutionContext* pair = nullptr;
     IExecutionContext* frame = nullptr;
-    Texture blocks[max_blocks + 1][PLANES];
+    Texture blocks[max_blocks + 1][PLANE_COUNT];
     void* memory = nullptr;
     cudaStream_t stream = nullptr;
     cudaEvent_t done = nullptr;
@@ -398,7 +398,7 @@ struct Rife : YuvLayout {
             slot.frame->setDeviceMemoryV2(slot.memory, (int64_t)memory);
         for (size_t i = 0; i < spreads.size(); i++) {
             const int c = spreads[i].c, w = spreads[i].w, h = spreads[i].h;
-            for (int plane = 0; plane < (c > 5 ? PLANES : 2); plane++) {
+            for (int plane = 0; plane < (c > 5 ? PLANE_COUNT : 2); plane++) {
                 if (!slot.blocks[i][plane].open(w, h, plane == MASK ? 1 : 4, 16, true))
                     return false;
             }
@@ -646,7 +646,7 @@ struct Rife : YuvLayout {
             scene.features[side] = frames[side]->features.texture;
         }
         for (int block = 0; block <= max_blocks; block++) {
-            for (int plane = 0; plane < PLANES; plane++) {
+            for (int plane = 0; plane < PLANE_COUNT; plane++) {
                 scene.read[block][plane] = slot.blocks[block][plane].texture;
                 scene.write[block][plane] = slot.blocks[block][plane].surface;
             }

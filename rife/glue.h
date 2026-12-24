@@ -145,7 +145,7 @@ public:
         };
         if (spec.kind == Spec::SPREAD || scene->shrink > 1) {
             Spread args = { { }, tiles };
-            std::copy_n(scene->write[spec.moved], PLANES, args.surfaces);
+            std::copy_n(scene->write[spec.moved], PLANE_COUNT, args.surfaces);
             const int error = launch(kernels.spread, &args, 32, 8);
             if (error || spec.kind == Spec::SPREAD)
                 return error;

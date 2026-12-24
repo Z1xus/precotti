@@ -5,13 +5,13 @@
 constexpr int max_blocks = 4;
 
 // the numbers of a pixel of a block: 4 for the flow, the mask and 8 more, each with its own size
-enum { FLOW, MASK, EXTRA0, EXTRA1, PLANES };
+enum { FLOW, MASK, EXTRA0, EXTRA1, PLANE_COUNT };
 
 // what the kernels read of a frame and write for it
 struct Scene {
     unsigned long long luma[2], chroma[2], features[2];
     // the last block comes after those that moved the pictures, when the picture is larger than the net
-    unsigned long long read[max_blocks + 1][PLANES], write[max_blocks + 1][PLANES];
+    unsigned long long read[max_blocks + 1][PLANE_COUNT], write[max_blocks + 1][PLANE_COUNT];
     Color color;
     float time;
     void* yuv;
@@ -41,7 +41,7 @@ struct Tiles {
 };
 
 struct Spread {
-    unsigned long long surfaces[PLANES];
+    unsigned long long surfaces[PLANE_COUNT];
     Tiles tiles;
 };
 
